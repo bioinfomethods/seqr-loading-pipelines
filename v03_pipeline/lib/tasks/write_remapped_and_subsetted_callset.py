@@ -124,8 +124,10 @@ class WriteRemappedAndSubsettedCallsetTask(BaseWriteTask):
                 callset_mt,
                 project_remap_ht,
             )
-            remap_lookup = hl.dict(
+            # Explicit type: the remap table is empty when VCF_ID is present but blank
+            remap_lookup = hl.literal(
                 {r.s: r.seqr_id for r in project_remap_ht.collect()},
+                hl.tdict(hl.tstr, hl.tstr),
             )
 
         families = parse_pedigree_ht_to_families(pedigree_ht)
