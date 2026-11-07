@@ -98,7 +98,7 @@ class ClickhouseTest(MockedDatarootTestCase):
                 `family_guid` String,
                 `xpos` UInt64 CODEC(Delta(8), ZSTD(1)),
                 `sample_type` Enum8('WES' = 0, 'WGS' = 1),
-                `is_annotated_in_any_gene` Boolean DEFAULT length(geneId_ids) > 1,
+                `is_annotated_in_any_gene` Boolean DEFAULT length(geneId_ids) > 0,
                 `geneId_ids` Array(UInt32),
                 `calls` Array(
                     Tuple(
@@ -1274,7 +1274,7 @@ class ClickhouseTest(MockedDatarootTestCase):
                 `family_guid` String,
                 `xpos` UInt64 CODEC(Delta(8), ZSTD(1)),
                 `sample_type` Enum8('WES' = 0, 'WGS' = 1),
-                `is_annotated_in_any_gene` Boolean DEFAULT length(geneId_ids) > 1,
+                `is_annotated_in_any_gene` Boolean DEFAULT length(geneId_ids) > 0,
                 `geneId_ids` Array(UInt32),
                 `calls` Array(
                     Tuple(
