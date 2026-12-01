@@ -1316,3 +1316,122 @@ class ClickhouseTest(MockedDatarootTestCase):
             project_gt_stats,
             [('project_d', 1, 1)],
         )
+
+    @patch.object(
+        ClickhouseReferenceDataset,
+        'for_reference_genome_dataset_type',
+        return_value=[],
+    )
+    def test_load_complete_run_keeps_other_sample_type(
+        self,
+        mock_for_reference_genome_dataset_type,
+    ):
+        # A family can hold both an exome and a genome. Loading a run of one sample type
+        # must replace only that sample type's entries for the run's families, leaving
+        # the other sample type's entries (and their gt stats) untouched.
+        client = get_clickhouse_client()
+        client.execute(
+            f"""
+            INSERT INTO {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/entries`
+            VALUES
+            (1, 'project_d', 'family_d1', 123456789, 'WGS', 0, CAST([] AS Array(UInt32)), [('sample_d1','HET')], 1),
+            (2, 'project_d', 'family_d2', 123456789, 'WES', 0, CAST([] AS Array(UInt32)), [('sample_d2','HET')], 1),
+            """,
+        )
+        # The test run's entries are all WES, for family_d1, family_d2 and family_d3.
+        load_complete_run(
+            ReferenceGenome.GRCh38,
+            DatasetType.SNV_INDEL,
+            TEST_RUN_ID,
+            ['project_d'],
+            ['family_d1', 'family_d2', 'family_d3'],
+        )
+        entries = client.execute(
+            f"""
+            SELECT family_guid, key, sample_type
+            FROM {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/entries` FINAL
+            WHERE project_guid = 'project_d'
+            """,
+        )
+        self.assertCountEqual(
+            entries,
+            [
+                # family_d1's genome survives a WES load for the same family.
+                ('family_d1', 1, 'WGS'),
+                ('family_d1', 0, 'WES'),
+                # family_d2's previous exome is replaced by the new one.
+                ('family_d2', 3, 'WES'),
+                ('family_d3', 4, 'WES'),
+            ],
+        )
+        gt_stats = client.execute(
+            f"""
+            SELECT key, ac_wes, ac_wgs
+            FROM {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/gt_stats` FINAL
+            WHERE ac_wes + ac_wgs > 0
+            """,
+        )
+        self.assertCountEqual(gt_stats, [(0, 2, 0), (1, 0, 1), (4, 1, 0)])
+
+    def test_rebuild_gt_stats_mv_column_order(self):
+        # rebuild_gt_stats re-runs the entries -> project_gt_stats materialized view's
+        # SELECT as an INSERT ... SELECT. A materialized view with TO maps its columns onto
+        # the target by name, so its SELECT need not follow the table's column order;
+        # INSERT ... SELECT maps by position. The rebuild must still land each column in
+        # the right place (here het/hom are swapped relative to the table). Key 1 is also
+        # the highest key, which the rebuild's key sharding must not drop.
+        table_name_builder = TableNameBuilder(
+            ReferenceGenome.GRCh38,
+            DatasetType.SNV_INDEL,
+            TEST_RUN_ID,
+        )
+        client = get_clickhouse_client()
+        client.execute(
+            f"""
+            DROP TABLE {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/entries_to_project_gt_stats_mv`
+            """,
+        )
+        client.execute(
+            f"""
+            CREATE MATERIALIZED VIEW {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/entries_to_project_gt_stats_mv`
+            TO {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/project_gt_stats`
+            AS SELECT
+                project_guid,
+                key,
+                sample_type,
+                sum(toInt32(arrayCount(s -> (s.gt = 'HOM'), calls) * sign)) AS hom_samples,
+                sum(toInt32(arrayCount(s -> (s.gt = 'HET'), calls) * sign)) AS het_samples
+            FROM {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/entries`
+            GROUP BY project_guid, key, sample_type
+            """,
+        )
+        client.execute(
+            f"""
+            INSERT INTO {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/entries`
+            VALUES
+            (0, 'project_a', 'family_a1', 123456789, 'WES', 0, CAST([] AS Array(UInt32)), [('sample_a1','HOM')], 1),
+            (1, 'project_a', 'family_a2', 123456789, 'WGS', 0, CAST([] AS Array(UInt32)), [('sample_a2','HET')], 1),
+            """,
+        )
+        # rebuild_gt_stats sizes its key ranges from gt_stats, so populate it first.
+        refresh_materialized_views(
+            table_name_builder,
+            ClickHouseMaterializedView.for_dataset_type_atomic_entries_update_refreshable(
+                DatasetType.SNV_INDEL,
+            ),
+            staging=False,
+        )
+        rebuild_gt_stats(
+            ReferenceGenome.GRCh38,
+            DatasetType.SNV_INDEL,
+            TEST_RUN_ID,
+            ['project_a'],
+        )
+        project_gt_stats = client.execute(
+            f"""
+            SELECT key, sum(het_samples), sum(hom_samples)
+            FROM {Env.CLICKHOUSE_DATABASE}.`GRCh38/SNV_INDEL/project_gt_stats`
+            GROUP BY key
+            """,
+        )
+        self.assertCountEqual(project_gt_stats, [(0, 0, 1), (1, 1, 0)])

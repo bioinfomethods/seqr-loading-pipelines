@@ -612,16 +612,43 @@ def stage_existing_project_partitions(
             )
 
 
+def run_sample_type_condition(table_name_builder: TableNameBuilder) -> str:
+    """SQL condition restricting staging entries to the sample type(s) in this run.
+
+    A family can hold entries of more than one sample type (an exome and a genome), but a
+    run carries only its own. Returns an empty string for dataset types whose entries
+    have no sample_type column (SV, GCNV), where every run replaces the family's entries.
+    """
+    staging_entries = table_name_builder.staging_dst_table(ClickHouseTable.ENTRIES)
+    columns = [r[0] for r in logged_query(f'DESCRIBE TABLE {staging_entries}')]
+    if 'sample_type' not in columns:
+        return ''
+    return f"""
+        AND toString(sample_type) IN (
+            SELECT DISTINCT assumeNotNull(sample_type)
+            FROM {table_name_builder.src_table(ClickHouseTable.ENTRIES)}
+        )
+    """
+
+
 def delete_existing_families_from_staging_entries(
     table_name_builder: TableNameBuilder,
     family_guids: list[str],
+    only_run_sample_types: bool = False,
 ) -> None:
+    # only_run_sample_types: retract just the sample type(s) the run is replacing, so a
+    # load of one sample type leaves the family's other sample types in place. Deleting
+    # families outright retracts everything.
+    sample_type_condition = (
+        run_sample_type_condition(table_name_builder) if only_run_sample_types else ''
+    )
     logged_query(
         f"""
         INSERT INTO {table_name_builder.staging_dst_table(ClickHouseTable.ENTRIES)}
         SELECT COLUMNS('.*') EXCEPT(sign, n_partitions, partition_id), -1 as sign
         FROM {table_name_builder.staging_dst_table(ClickHouseTable.ENTRIES)}
         WHERE family_guid in %(family_guids)s
+        {sample_type_condition}
         """,
         {'family_guids': family_guids},
     )
@@ -765,6 +792,7 @@ def validate_family_guid_counts(
         FROM $table_name
         WHERE project_guid in %(project_guids)s
         AND family_guid in %(family_guids)s
+        $sample_type_condition
         GROUP BY 1
         """,
     )
@@ -774,16 +802,20 @@ def validate_family_guid_counts(
                 table_name=table_name_builder.src_table(
                     ClickHouseTable.ENTRIES,
                 ),
+                sample_type_condition='',
             ),
             {'family_guids': family_guids, 'project_guids': project_guids},
         ),
     )
+    # Compare against the run's sample type(s) only: entries of the family's other sample
+    # types are deliberately left in place by delete_existing_families_from_staging_entries.
     dst_family_counts = dict(
         logged_query(
             query.substitute(
                 table_name=table_name_builder.staging_dst_table(
                     ClickHouseTable.ENTRIES,
                 ),
+                sample_type_condition=run_sample_type_condition(table_name_builder),
             ),
             {'family_guids': family_guids, 'project_guids': project_guids},
         ),
@@ -966,6 +998,7 @@ def atomic_insert_entries(
     delete_existing_families_from_staging_entries(
         table_name_builder,
         family_guids,
+        only_run_sample_types=True,
     )
     insert_new_entries(
         table_name_builder,
@@ -1133,20 +1166,44 @@ def rebuild_gt_stats(
         table_name_builder.dst_prefix,
         table_name_builder.staging_dst_prefix,
     )
+    # The materialized view writes to its TO table by column name, so its SELECT need not
+    # follow the table's column order -- but INSERT ... SELECT maps by position. Name the
+    # target columns in the SELECT's order (a view's own columns are listed in that order).
+    mv_columns = [
+        r[0]
+        for r in logged_query(
+            """
+            SELECT name FROM system.columns
+            WHERE database = %(database)s AND table = %(name)s
+            ORDER BY position
+            """,
+            {
+                'database': Env.CLICKHOUSE_DATABASE,
+                'name': table_name_builder.dst_table(
+                    ClickHouseMaterializedView.ENTRIES_TO_PROJECT_GT_STATS_MV,
+                )
+                .split('.')[1]
+                .replace('`', ''),
+            },
+        )
+    ]
+    insert_columns = ', '.join(f'`{column}`' for column in mv_columns)
     # NB: encountered OOMs with large projects, necessitating sharding the insertion query.
     max_key = logged_query(
         f"""
         SELECT max(key) FROM {table_name_builder.dst_table(ClickHouseTable.GT_STATS)}
         """,
     )[0][0]
-    step = math.ceil(max_key / 5)
-    for range_start in range(0, max_key, step):
+    # Shard keys [0, max_key] inclusive. range(0, max_key, ...) skipped max_key itself
+    # whenever it was a multiple of the step, and a step of 0 (max_key 0) raised.
+    step = max(1, math.ceil((max_key + 1) / 5))
+    for range_start in range(0, max_key + 1, step):
         range_end = min(range_start + step, max_key + 1)
         logged_query(
             f"""
             INSERT INTO {
                 table_name_builder.staging_dst_table(ClickHouseTable.PROJECT_GT_STATS)
-            }
+            } ({insert_columns})
             {
                 select_statement.replace(
                     'GROUP BY project_guid',
