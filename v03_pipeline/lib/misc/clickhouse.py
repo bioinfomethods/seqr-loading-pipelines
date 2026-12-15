@@ -31,6 +31,12 @@ REDACTED = 'REDACTED'
 STAGING_CLICKHOUSE_DATABASE = 'staging'
 
 
+def keying_database() -> str:
+    """The persistent database for K2 keying (lease, keyed run copies). Not `staging`,
+    which drop_staging_db() drops several times within one load."""
+    return f'{Env.CLICKHOUSE_DATABASE}_keying'
+
+
 class ClickHouseTable(StrEnum):
     ANNOTATIONS_DISK = 'annotations_disk'
     ANNOTATIONS_MEMORY = 'annotations_memory'
@@ -189,6 +195,9 @@ class TableNameBuilder:
     reference_genome: ReferenceGenome
     dataset_type: DatasetType
     run_id: str
+    # True once assign_keys has built keyed copies of a contract 2 (key-free) run: the load
+    # then reads those copies instead of the run's parquet files.
+    keyed: bool = False
 
     @property
     def run_id_hash(self):
@@ -214,7 +223,25 @@ class TableNameBuilder:
     def staging_dst_table(self, clickhouse_table: ClickHouseTable):
         return f'{self.staging_dst_prefix}/{clickhouse_table.value}`'
 
-    def src_table(self, clickhouse_table: ClickHouseTable):
+    def keyed_table(self, name: str) -> str:
+        return f'{keying_database()}.`{self.run_id_hash}/{self.reference_genome.value}/{self.dataset_type.value}/{name}`'
+
+    def src_table(
+        self,
+        clickhouse_table: ClickHouseTable,
+        structure: str | None = None,
+    ):
+        """The run's file for clickhouse_table, as a table function. structure: an explicit
+        column list, so the parquet reader matches columns and nested fields by name, as it
+        does when it takes the structure from an insertion table."""
+        if self.keyed:
+            return self.keyed_table(
+                {
+                    new_variants_parquet_path: 'new_variants',
+                    new_transcripts_parquet_path: 'new_transcripts',
+                    new_entries_parquet_path: 'new_entries',
+                }[clickhouse_table.src_path_fn],
+            )
         # Use CLICKHOUSE_DATA_DIR if set, otherwise fall back to PIPELINE_DATA_DIR
         base_dir = os.getenv('CLICKHOUSE_DATA_DIR', Env.PIPELINE_DATA_DIR)
 
@@ -229,11 +256,17 @@ class TableNameBuilder:
         # handle s3:// and gs:// URL schemes.
         path = relative_path.rstrip('/') + '/*.parquet'
 
+        quoted = (
+            structure.replace('\\', '\\\\').replace("'", "\\'") if structure else None
+        )
         if path.startswith('s3://'):
-            return f"s3('{path}', 'Parquet')"
+            return f"s3('{path}', 'Parquet'" + (f", '{quoted}')" if quoted else ')')
         if path.startswith('gs://'):
-            return f"gcs({GCS_NAMED_COLLECTION}, url='{path.replace('gs://', GOOGLE_XML_API_PATH)}')"
-        return f"file('{path}', 'Parquet')"
+            return (
+                f"gcs({GCS_NAMED_COLLECTION}, url='{path.replace('gs://', GOOGLE_XML_API_PATH)}'"
+                + (f", format='Parquet', structure='{quoted}')" if quoted else ')')
+            )
+        return f"file('{path}', 'Parquet'" + (f", '{quoted}')" if quoted else ')')
 
 
 class ClickhouseReferenceDataset(StrEnum):
@@ -458,7 +491,13 @@ class ClickhouseReferenceDataset(StrEnum):
         self.refresh_search(table_name_builder)
 
 
-def logged_query(query, params=None, timeout: int | None = None):
+def logged_query(
+    query,
+    params=None,
+    timeout: int | None = None,
+    query_id: str | None = None,
+    settings: dict | None = None,
+):
     client = get_clickhouse_client(timeout)
     sanitized_query = query
     if Env.CLICKHOUSE_WRITER_PASSWORD:
@@ -466,8 +505,41 @@ def logged_query(query, params=None, timeout: int | None = None):
             Env.CLICKHOUSE_WRITER_PASSWORD,
             REDACTED,
         )
-    logger.info(f'Executing query: {sanitized_query} | Params: {params}')
-    return client.execute(query, params)
+    query_id_note = f' | query_id: {query_id}' if query_id else ''
+    logger.info(f'Executing query: {sanitized_query} | Params: {params}{query_id_note}')
+    return client.execute(
+        query,
+        params,
+        **{'query_id': query_id} if query_id else {},
+        **{'settings': settings} if settings else {},
+    )
+
+
+def insert_column_lists(
+    table_name_builder: TableNameBuilder,
+    clickhouse_table: ClickHouseTable,
+    dst_table: str,
+) -> tuple[str, str]:
+    """(insert column list, select list) for INSERT INTO dst ... SELECT ... FROM src.
+
+    A parquet table function takes its structure from the insertion table, so SELECT * picks
+    the destination's columns by name. A keyed copy (a real table) has every column of the
+    file, so for it the columns are named: those of the destination that the copy has.
+    """
+    if not table_name_builder.keyed or clickhouse_table.select_fields != '*':
+        return '', clickhouse_table.select_fields
+    src_cols = {
+        r[0]
+        for r in logged_query(
+            f'DESCRIBE TABLE {table_name_builder.src_table(clickhouse_table)}',
+        )
+    }
+    cols = [
+        f'`{r[0]}`'
+        for r in logged_query(f'DESCRIBE TABLE {dst_table}')
+        if r[0] in src_cols and r[2] not in ('MATERIALIZED', 'ALIAS')
+    ]
+    return f'({", ".join(cols)})', ', '.join(cols)
 
 
 def drop_staging_db():
@@ -904,17 +976,27 @@ def direct_insert_annotations(
     ):
         disk_backed_dst_table = table_name_builder.dst_table(clickhouse_table)
         disk_backed_src_table = table_name_builder.src_table(clickhouse_table)
+        into, select = insert_column_lists(
+            table_name_builder,
+            clickhouse_table,
+            disk_backed_dst_table,
+        )
         logged_query(
             f"""
-            INSERT INTO {disk_backed_dst_table}
-            SELECT {clickhouse_table.select_fields}
+            INSERT INTO {disk_backed_dst_table} {into}
+            SELECT {select}
             FROM {disk_backed_src_table} WHERE {clickhouse_table.key_field} IN {table_name_builder.staging_dst_prefix}/_tmp_loadable_keys`
             """,
         )
+    into, select = insert_column_lists(
+        table_name_builder,
+        ClickHouseTable.ANNOTATIONS_MEMORY,
+        dst_table,
+    )
     logged_query(
         f"""
-        INSERT INTO {dst_table}
-        SELECT {ClickHouseTable.ANNOTATIONS_MEMORY.select_fields}
+        INSERT INTO {dst_table} {into}
+        SELECT {select}
         FROM {src_table} WHERE {ClickHouseTable.ANNOTATIONS_MEMORY.key_field} IN {table_name_builder.staging_dst_prefix}/_tmp_loadable_keys`
         """,
     )
@@ -928,10 +1010,11 @@ def direct_insert_all_keys(
 ) -> None:
     dst_table = table_name_builder.dst_table(clickhouse_table)
     src_table = table_name_builder.src_table(clickhouse_table)
+    into, select = insert_column_lists(table_name_builder, clickhouse_table, dst_table)
     logged_query(
         f"""
-        INSERT INTO {dst_table}
-        SELECT {clickhouse_table.select_fields}
+        INSERT INTO {dst_table} {into}
+        SELECT {select}
         FROM {src_table}
         """,
     )
@@ -1022,6 +1105,7 @@ def load_complete_run(
     run_id: str,
     project_guids: list[str],
     family_guids: list[str],
+    assay: str | None = None,
 ):
     msg = f'Attempting load of run: {reference_genome.value}/{dataset_type.value}/{run_id}'
     logger.info(msg)
@@ -1030,7 +1114,46 @@ def load_complete_run(
         dataset_type,
         run_id,
     )
-    for clickhouse_table in ClickHouseTable.for_dataset_type(dataset_type):
+    # Imported here: clickhouse_keying imports this module.
+    from v03_pipeline.lib.misc import clickhouse_keying as keying
+
+    if keying.run_contract(table_name_builder) == keying.RUN_CONTRACT_KEY_FREE:
+        keying.ensure_keying_tables()
+        if assay is not None:
+            keying.check_project_assay(project_guids, assay)
+        keying.take_lease(table_name_builder)
+        try:
+            keying.wait_for_running_keying()
+            keying.assign_keys(table_name_builder)
+            table_name_builder.keyed = True
+            _load_run_tables(table_name_builder, project_guids, family_guids)
+            keying.verify_keys_unchanged(table_name_builder)
+            keying.drop_keyed_tables(table_name_builder)
+        finally:
+            keying.release_lease(table_name_builder)
+        return
+    if dataset_type == DatasetType.SNV_INDEL:
+        # Hail numbers keys from the HPC annotations table, which knows nothing of keys the
+        # loader has assigned since: refuse a run whose keys disagree with key_lookup.
+        conflicts = keying.keyed_run_conflicts(table_name_builder)
+        if conflicts:
+            msg = (
+                f'Run {run_id} carries its own keys, and {conflicts} of them disagree with '
+                'key_lookup (a key already used for another variant, or a variant already '
+                'keyed differently). Re-run it through the key-free pipeline.'
+            )
+            raise keying.KeyingError(msg)
+    _load_run_tables(table_name_builder, project_guids, family_guids)
+
+
+def _load_run_tables(
+    table_name_builder: TableNameBuilder,
+    project_guids: list[str],
+    family_guids: list[str],
+) -> None:
+    for clickhouse_table in ClickHouseTable.for_dataset_type(
+        table_name_builder.dataset_type,
+    ):
         clickhouse_table.insert(
             table_name_builder=table_name_builder,
             project_guids=project_guids,
@@ -1039,8 +1162,8 @@ def load_complete_run(
     for (
         clickhouse_reference_data
     ) in ClickhouseReferenceDataset.for_reference_genome_dataset_type(
-        reference_genome,
-        dataset_type,
+        table_name_builder.reference_genome,
+        table_name_builder.dataset_type,
     ):
         clickhouse_reference_data.insert_into_seqr_variants_and_refresh_search(
             table_name_builder=table_name_builder,

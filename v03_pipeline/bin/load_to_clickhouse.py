@@ -46,6 +46,15 @@ def main():
         nargs='+',
         help='Family GUIDs (space-separated)',
     )
+    parser.add_argument(
+        '--assay',
+        choices=['', 'LRS'],
+        default=None,
+        help=(
+            "The run's assay: '' for short read, 'LRS' for long read. When given, the load "
+            'fails unless every project has this assay in seqrdb_project_assay_dict.'
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -64,6 +73,7 @@ def main():
         run_id=args.run_id,
         project_guids=args.project_guids,
         family_guids=args.family_guids,
+        assay=args.assay,
     )
 
     logger.info('ClickHouse load completed successfully!')
