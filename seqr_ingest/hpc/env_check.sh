@@ -3,6 +3,8 @@
 #
 #   hpc/env_check.sh <test-dir-on-/misc> [--vep-cache DIR] [--s3-runs s3://bucket/prefix/] [--skip-slurm]
 #
+# --s3-runs lists the prefix through the bastion: set BASTION (and SSH_KEY, SSH_OPTS) first.
+#
 # Writes only under <test-dir> and /scratch/$USER/seqr-ingest-check. Run it on a login node:
 # it submits two small SLURM jobs for the singleton test and waits up to 15 minutes for them.
 # Extra sbatch options (partition, account): export SBATCH_EXTRA="--partition=x --account=y"
@@ -96,14 +98,14 @@ if command -v bpipe >/dev/null 2>&1; then
 else
     result WARN bpipe "bpipe not on PATH (module load bpipe?)"
 fi
-if command -v aws >/dev/null 2>&1; then
-    result PASS aws_cli "$(aws --version 2>&1 | head -1)"
-    if [ -n "$S3_RUNS" ]; then
-        N=$(aws s3 ls "$S3_RUNS" 2>>"$OUT" | wc -l)
-        [ "$N" -gt 0 ] && result PASS s3_runs "$N entries under $S3_RUNS" || result FAIL s3_runs "cannot list $S3_RUNS"
+# HPC has no direct S3 access: S3 goes through the bastion (hpc/s3_via_bastion.sh, needs BASTION).
+if [ -n "$S3_RUNS" ]; then
+    if [ -z "${BASTION:-}" ]; then
+        result FAIL s3_runs "set BASTION=user@host (and SSH_KEY, SSH_OPTS if needed) to list $S3_RUNS"
+    else
+        N=$("$(dirname "$0")/s3_via_bastion.sh" ls "$S3_RUNS" 2>>"$OUT" | wc -l)
+        [ "$N" -gt 0 ] && result PASS s3_runs "$N entries under $S3_RUNS via $BASTION" || result FAIL s3_runs "cannot list $S3_RUNS via $BASTION"
     fi
-else
-    result WARN aws_cli "aws CLI not on PATH"
 fi
 
 # --- VEP cache read cost: a rough proxy for whether a node-local copy is worth it

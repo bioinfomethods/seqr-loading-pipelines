@@ -13,7 +13,7 @@ Allow about half a day of hands-on time. The profiling array and the stress test
 
 | Step | Tests | Plan section |
 |---|---|---|
-| 1. Environment | `/scratch` is node-local and writable. `/misc` is NFS, with a working rename. Apptainer, Bpipe and AWS CLI are present. SLURM `--dependency=singleton` keeps jobs single-instance. | Scratch and NFS; Bpipe pipelines |
+| 1. Environment | `/scratch` is node-local and writable. `/misc` is NFS, with a working rename. Apptainer and Bpipe are present. S3 is reachable through the bastion. SLURM `--dependency=singleton` keeps jobs single-instance. | Scratch and NFS; Bpipe pipelines |
 | 2. Cache stress | The lock-free shard cache stays correct with writers, readers and a compactor on different nodes over NFS, and how long a shard takes to become visible on other nodes | Cache store |
 | 3. ClickHouse | The tunnel works from the tools. ClickHouse refuses a duplicate `query_id`, which the K2 guard needs. What the server does when the tunnel drops. The **baseline export** before any wipe. | Loader changes (K2); Baseline |
 | 4. Run directories | Every loaded family has a Hail run directory in S3. Current runs match the pinned parquet schemas. Runs carry all their variants, which the per-family diff needs. | Run contract; Baseline |
@@ -26,14 +26,26 @@ by committing it to a branch of the fork and pulling it there, or by copying the
 across. Then, on a login node:
 
 ```bash
-export P0=/misc/bioinf-ops/seqr-clickhouse-ingest/phase0      # all phase 0 outputs
-seqr_ingest/hpc/install.sh /misc/bioinf-ops/seqr-clickhouse-ingest/seqr-ingest
-export SEQR_INGEST=/misc/bioinf-ops/seqr-clickhouse-ingest/seqr-ingest/venv/bin/seqr-ingest
+export P0=/misc/bioinf-ops/seqr-loading-clickhouse-nohail/phase0      # all phase 0 outputs
+seqr_ingest/hpc/install.sh /misc/bioinf-ops/seqr-loading-clickhouse-nohail/seqr-ingest
+export SEQR_INGEST=/misc/bioinf-ops/seqr-loading-clickhouse-nohail/seqr-ingest/venv/bin/seqr-ingest
 mkdir -p "$P0"
 ```
 
 The installer uses `uv` if it is on `PATH`, because uv can fetch Python 3.11 itself. Otherwise it
-needs `python3` 3.10 or newer (`PYTHON=/path/to/python3.11`). If compute nodes need a partition or
+needs `python3` 3.10 or newer (`PYTHON=/path/to/python3.11`). HPC cannot reach S3 directly. Every S3 command here goes through the bastion with
+`hpc/s3_via_bastion.sh`, which runs the aws CLI there and streams files across SSH as tar. That
+is the same pattern as the current load step. Set the same connection details it uses:
+
+```bash
+export BASTION=<user>@<bastion host>
+export SSH_KEY=<private key>                 # if not the default
+export SSH_OPTS="<any other ssh options the load step passes>"
+export REMOTE_TMP=<staging dir on the bastion> # default /tmp; needs room for the largest run
+S3=seqr_ingest/hpc/s3_via_bastion.sh
+```
+
+If compute nodes need a partition or
 account, set `export SBATCH_EXTRA="--partition=... --account=..."` for steps 1, 2 and 5.
 
 ## 1. Environment check (login node, about 5 minutes)
@@ -154,7 +166,7 @@ The session is read-only, so this uses a long `SELECT`. Phase 4 repeats the test
 ```bash
 S3_RUNS=<S3 prefix holding the run directories>
 # metadata and markers only: small, even for every run
-aws s3 sync "$S3_RUNS" "$P0/runs-meta/" --exclude '*' \
+$S3 pull "$S3_RUNS" "$P0/runs-meta/" --exclude '*' \
     --include '*/metadata.json' --include '*/_SUCCESS' --include '*/_CLICKHOUSE_LOAD_SUCCESS'
 
 $SEQR_INGEST runs-index "$P0/runs-meta" --out "$P0/runs_index.parquet" \
@@ -174,7 +186,7 @@ Next, download the suggested runs in full (`suggest` lines: 3 per sample type). 
 runs from LRS projects by hand, and if any family was loaded twice, both of its runs:
 
 ```bash
-for r in <run ids>; do aws s3 sync "$S3_RUNS/$r/" "$P0/runs/$r/"; done   # adjust to the S3 layout
+for r in <run ids>; do $S3 pull "$S3_RUNS/$r/" "$P0/runs/$r/"; done   # one at a time: each is staged on the bastion
 $SEQR_INGEST inspect-run "$P0"/runs/* --json "$P0/inspect.json"
 $SEQR_INGEST diff-runs "$P0/runs/<a run>" "$P0/runs/<the same run>"      # smoke test: IDENTICAL
 $SEQR_INGEST diff-runs "$P0/runs/<family X, older>" "$P0/runs/<family X, newer>"   # if one exists
