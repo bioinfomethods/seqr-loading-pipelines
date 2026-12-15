@@ -7,7 +7,7 @@ Phase 0 commands (assumption checks; none of them writes to ClickHouse):
   inspect-run      check a run directory against the contract and the plan's assumptions
   diff-runs        field-by-field diff of two run directories, by variantId
   runs-index       index run directories; with --loaded-families, map the baseline to runs
-  ch               ClickHouse: check, baseline-export, hold-query, find-query (all read-only)
+  ch               ClickHouse: check, baseline-export, key-diagnose, ps, hold-query, find-query (read-only)
   cache-stress     shard-cache stress test: writer | reader | compactor | verify | local
 """
 
@@ -151,8 +151,17 @@ def cmd_ch(a) -> int:
             print(f"   {f['level']:5} {f['code']}: {f['message']}", file=sys.stderr)
         print(f'wrote {a.out_dir}', file=sys.stderr)
         return 1 if any(f['level'] == 'fail' for f in m['findings']) else 0
+    if a.ch_cmd == 'key-diagnose':
+        d = ch.key_diagnose(cfg, a.out_dir)
+        for line in d['reading']:
+            print(f'   {line}', file=sys.stderr)
+        print(f'wrote {a.out_dir}/key_diagnose.json', file=sys.stderr)
+        return 0
     if a.ch_cmd == 'hold-query':
         _print_json(ch.hold_query(cfg, a.seconds))
+        return 0
+    if a.ch_cmd == 'ps':
+        _print_json(ch.running_queries(cfg, a.all))
         return 0
     if a.ch_cmd == 'find-query':
         _print_json(ch.find_query(cfg, a.query_id))
@@ -233,8 +242,12 @@ def build_parser() -> argparse.ArgumentParser:
     chs.add_parser('check', help='connectivity, tables, and the query_id guard K2 relies on')
     x = chs.add_parser('baseline-export', help='save loaded families, gt_stats, schema, key checks')
     x.add_argument('out_dir')
+    x = chs.add_parser('key-diagnose', help='why keys map to several variants or none, and which families')
+    x.add_argument('out_dir')
     x = chs.add_parser('hold-query', help='run one long query (tunnel-drop experiment)')
     x.add_argument('--seconds', type=float, default=120)
+    x = chs.add_parser('ps', help='queries running now (default: only seqr-ingest ones)')
+    x.add_argument('--all', action='store_true', help='every client, not only seqr-ingest')
     x = chs.add_parser('find-query', help='is a query still running, and how did it end?')
     x.add_argument('query_id')
     s.set_defaults(func=cmd_ch)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -55,7 +56,12 @@ def _exists(client: Client, table: str, genome: str = GENOME, dataset: str = DAT
         {'n': f'{genome}/{dataset}/{table}'})[0][0])
 
 
-def _write_parquet_stream(client: Client, sql: str, columns: list[str], path: str, batch: int = 200_000) -> int:
+def _log(msg: str) -> None:
+    print(f'[{datetime.now().strftime("%H:%M:%S")}] {msg}', file=sys.stderr, flush=True)
+
+
+def _write_parquet_stream(client: Client, sql: str, columns: list[str], path: str, batch: int = 200_000,
+                          settings: dict | None = None) -> int:
     """Stream a query into a parquet file without holding the result in memory."""
     tmp = path + '.tmp'
     writer = None
@@ -73,11 +79,13 @@ def _write_parquet_stream(client: Client, sql: str, columns: list[str], path: st
         writer.write_table(tbl)
         rows.clear()
 
-    for row in client.execute_iter(sql, settings={'max_block_size': 65536}):
+    for row in client.execute_iter(sql, settings={'max_block_size': 65536, **(settings or {})}):
         rows.append(row)
         n += 1
         if len(rows) >= batch:
             flush()
+            if n % 1_000_000 == 0:
+                _log(f'  {os.path.basename(path)}: {n:,} rows')
     flush()
     if writer is None:  # empty result: still write a file with the right columns
         pq.write_table(pa.table({c: pa.array([], pa.string()) for c in columns}), tmp)
@@ -109,6 +117,10 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
         'WHERE database = currentDatabase() ORDER BY name')
     manifest['tables'] = [
         {'name': n, 'engine': e, 'total_rows': r, 'total_bytes': b} for n, e, r, b in tables]
+    _log('1/6 schema and DDL; table sizes:')
+    for n_, _e, r_, b_ in tables:
+        if n_.startswith(f'{genome}/{dataset}/') and r_ is not None:
+            _log(f'  {n_}: {r_:,} rows, {(b_ or 0) / 2**30:.1f} GiB')
     schema = {}
     for name, engine, *_ in tables:
         if engine in ('View', 'MaterializedView', 'Dictionary') and not name.startswith(f'{genome}/{dataset}/'):
@@ -126,6 +138,7 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
     with open(os.path.join(out_dir, 'schema.json'), 'w') as fh:
         json.dump(schema, fh, indent=1)
 
+    _log('2/6 dictionaries')
     # 2. Dictionaries: status and memory (answers the gt_stats_dict RAM question)
     manifest['dictionaries'] = [
         dict(zip(('name', 'status', 'type', 'element_count', 'bytes_allocated', 'last_exception'), r))
@@ -136,6 +149,7 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
         if d['last_exception']:
             add('warn', 'dictionary_exception', f"{d['name']}: {d['last_exception'][:200]}")
 
+    _log('3/6 loaded families (one GROUP BY over entries)')
     # 3. Loaded families
     entries = t('entries', genome, dataset)
     n = _write_parquet_stream(
@@ -150,6 +164,9 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
         f'SELECT count(DISTINCT project_guid) FROM (SELECT project_guid, family_guid, sample_type FROM {entries} '
         f'GROUP BY ALL HAVING sum(sign) > 0)')[0][0]
 
+    _log(f'  {n:,} loaded families')
+    _log('4/6 gt_stats by variantId (the server sums and joins before the first row arrives; '
+         'then one row per variant comes through the tunnel)')
     # 4. gt_stats by variantId (SummingMergeTree: sum per key, as a merge would)
     key_lookup = t('key_lookup', genome, dataset)
     gt_stats = t('gt_stats', genome, dataset)
@@ -165,6 +182,8 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
     manifest['gt_stats_rows'] = n
     manifest['gt_stats_columns'] = gt_cols
 
+    _log(f'  {n:,} gt_stats rows')
+    _log('5/6 key consistency checks (several full scans of key_lookup)')
     # 5. Key consistency: the facts K2 and the re-key rely on
     kc: dict = {}
     kc['key_lookup_rows'], kc['key_lookup_distinct_keys'], kc['key_min'], kc['key_max'] = client.execute(
@@ -188,6 +207,7 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
         if kc[k]:
             add('warn', k, f'{kc[k]} ({k.replace("_", " ")})')
 
+    _log('6/6 project assays')
     # 6. Project assays (the LRS rule)
     try:
         manifest['project_assays'] = [
@@ -292,6 +312,169 @@ def find_query(cfg: dict, query_id: str) -> dict:
                         'wait-before-retry guard is needed. A QueryFinish entry: it completed anyway. '
                         'An ExceptionWhileProcessing entry: the server cancelled it on disconnect.'),
     }
+
+
+def running_queries(cfg: dict, all_clients: bool = False) -> list[dict]:
+    """Queries running now: by default only this tool's (what is baseline-export doing?)."""
+    client = connect(cfg)
+    where = '' if all_clients else "WHERE client_name LIKE '%seqr-ingest%'"
+    return [
+        dict(zip(('query_id', 'user', 'elapsed_s', 'read_rows', 'total_rows_approx', 'percent', 'memory',
+                  'written_rows', 'query'), r))
+        for r in client.execute(
+            'SELECT query_id, user, round(elapsed), read_rows, total_rows_approx, '
+            'if(total_rows_approx > 0, round(100 * read_rows / total_rows_approx, 1), NULL), '
+            'formatReadableSize(memory_usage), written_rows, substring(query, 1, 160) '
+            f'FROM system.processes {where} ORDER BY elapsed DESC')
+        if not r[8].startswith('SELECT query_id, user, round(elapsed)')]
+
+
+def _xpos_of(expr: str) -> str:
+    """SQL: the seqr xpos of a variantId 'chrom-pos-ref-alt' (chr prefix optional)."""
+    c = f"replaceRegexpOne(splitByChar('-', {expr})[1], '^chr', '')"
+    idx = f"multiIf({c} = 'X', 23, {c} = 'Y', 24, {c} IN ('M', 'MT'), 25, toUInt64OrZero({c}))"
+    return f"({idx} * 1000000000 + toUInt64OrZero(splitByChar('-', {expr})[2]))"
+
+
+def key_diagnose(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str = DATASET,
+                 bucket: int = 1_000_000) -> dict:
+    """Why do keys map to several variants, or to none, and which families does it touch? Read-only.
+
+    Two causes leave different fingerprints:
+    - keys handed out twice from a stale high-water mark (overlapping runs, or the HPC
+      annotations table out of step with ClickHouse): the variants sharing a key are unrelated
+      (different positions) and the colliding keys sit in bands. A variant re-keyed this way
+      overwrites its key_lookup row (the primary key is variantId), which leaves its old key
+      orphaned in entries and gt_stats.
+    - one variant spelled two ways (e.g. with and without a chr prefix): the variants sharing a
+      key are at the same position.
+    Positions are compared through xpos, which entries and annotations carry, against the
+    position spelled in each variantId.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    client = connect(cfg)
+    kl, am, en = (t(x, genome, dataset) for x in ('key_lookup', 'annotations_memory', 'entries'))
+
+    def cols(table):
+        return {r[0] for r in client.execute(f'DESCRIBE TABLE {table}')}
+
+    am_xpos, en_xpos = 'xpos' in cols(am), 'xpos' in cols(en)
+    big = {'max_execution_time': 0, 'join_algorithm': 'direct,parallel_hash,hash'}
+    out: dict = {'genome': genome, 'dataset': dataset, 'bucket_size': bucket}
+    colliding = f'(SELECT key, groupArray(variantId) AS v FROM {kl} GROUP BY key HAVING count() > 1)'
+    xl = _xpos_of('l.variantId')
+    xx = _xpos_of('x')
+
+    _log('1/5 keys shared by several variantIds: what the variants have in common')
+    r = client.execute(
+        'SELECT count(), sum(length(v)), max(length(v)), '
+        f'countIf(arrayUniq(arrayMap(x -> {xx}, v)) = 1), '
+        "countIf(arrayUniq(arrayMap(x -> replaceRegexpOne(splitByChar('-', x)[1], '^chr', ''), v)) = 1), "
+        "countIf(arrayUniq(arrayMap(x -> replaceRegexpOne(x, '^chr', ''), v)) < length(v)), "
+        f'min(key), max(key) FROM {colliding}', settings=big)[0]
+    out['collisions'] = dict(zip(
+        ('keys', 'variantIds', 'max_variantIds_per_key', 'same_position', 'same_chromosome',
+         'same_variant_up_to_chr_prefix', 'min_key', 'max_key'), r))
+
+    _log('2/5 where in the key range shared and orphan keys sit')
+    hist: dict = {}
+    for name, sql in (
+            ('all_keys', f'SELECT intDiv(key, {bucket}) AS b, count() FROM {kl} GROUP BY b'),
+            ('shared_keys', f'SELECT intDiv(key, {bucket}) AS b, count() FROM {colliding} GROUP BY b'),
+            ('orphan_entry_keys', f'SELECT intDiv(key, {bucket}) AS b, uniqExact(key) FROM {en} '
+                                  f'WHERE key NOT IN (SELECT key FROM {kl}) GROUP BY b')):
+        for b, n in client.execute(sql, settings=big):
+            hist.setdefault(b, {'bucket_start': b * bucket})[name] = n
+    out['key_histogram'] = [hist[b] for b in sorted(hist)]
+
+    if am_xpos:
+        _log('3/5 does each key_lookup row agree with the position of its annotation?')
+        r = client.execute(
+            f'SELECT count(), countIf(a.key = 0), countIf(a.key != 0 AND a.xpos = {xl}), '
+            f'countIf(a.key != 0 AND a.xpos != {xl}) '
+            f'FROM {kl} AS l LEFT JOIN {am} AS a ON l.key = a.key', settings=big)[0]
+        out['key_lookup_vs_annotations'] = dict(zip(
+            ('rows', 'no_annotation', 'position_matches', 'position_differs'), r))
+        m = f'arrayCount(x -> {xx} = a.xpos, c.v)'
+        r = client.execute(
+            f'SELECT count(), countIf({m} = 1), countIf({m} = 0), countIf({m} > 1) '
+            f'FROM {colliding} AS c LEFT JOIN {am} AS a ON c.key = a.key', settings=big)[0]
+        out['shared_keys_vs_annotations'] = dict(zip(
+            ('keys', 'annotation_matches_one_variant', 'annotation_matches_none',
+             'annotation_matches_several'), r))
+    else:
+        out['key_lookup_vs_annotations'] = {'skipped': 'annotations_memory has no xpos column'}
+
+    if en_xpos and am_xpos:
+        _log('4/5 per family: live genotype rows on bad keys (one pass over entries)')
+        columns = ['project_guid', 'family_guid', 'sample_type', 'live_rows', 'rows_on_shared_keys',
+                   'rows_on_orphan_keys', 'rows_without_annotation', 'rows_annotation_at_other_position']
+        n = _write_parquet_stream(
+            client,
+            'SELECT e.project_guid, e.family_guid, toString(e.sample_type) AS sample_type, '
+            'sum(e.sign) AS live_rows, '
+            f'sumIf(e.sign, e.key IN (SELECT key FROM {colliding})) AS rows_on_shared_keys, '
+            f'sumIf(e.sign, e.key NOT IN (SELECT key FROM {kl})) AS rows_on_orphan_keys, '
+            'sumIf(e.sign, a.key = 0) AS rows_without_annotation, '
+            'sumIf(e.sign, a.key != 0 AND a.xpos != e.xpos) AS rows_annotation_at_other_position '
+            f'FROM {en} AS e LEFT JOIN {am} AS a ON e.key = a.key '
+            'GROUP BY e.project_guid, e.family_guid, e.sample_type HAVING live_rows > 0 '
+            'ORDER BY e.project_guid, e.family_guid, sample_type',
+            columns, os.path.join(out_dir, 'affected_families.parquet'), settings=big)
+        fams = pq.read_table(os.path.join(out_dir, 'affected_families.parquet')).to_pylist() if n else []
+        bad = [f for f in fams if f['rows_on_shared_keys'] or f['rows_on_orphan_keys']
+               or f['rows_annotation_at_other_position']]
+        out['families'] = {
+            'loaded': len(fams), 'affected': len(bad),
+            'live_rows': sum(f['live_rows'] for f in fams),
+            **{k: sum(f[k] for f in fams) for k in columns[4:]},
+            'by_project': _by_project(bad),
+        }
+    else:
+        out['families'] = {'skipped': 'entries or annotations_memory has no xpos column'}
+
+    _log('5/5 reading the results')
+    out['reading'] = _key_verdict(out)
+    with open(os.path.join(out_dir, 'key_diagnose.json'), 'w') as fh:
+        json.dump(out, fh, indent=1, default=str)
+    return out
+
+
+def _by_project(fams: list[dict]) -> list[dict]:
+    agg: dict = {}
+    for f in fams:
+        p = agg.setdefault(f['project_guid'], {'project_guid': f['project_guid'], 'families': 0, 'bad_rows': 0})
+        p['families'] += 1
+        p['bad_rows'] += (f['rows_on_shared_keys'] + f['rows_on_orphan_keys']
+                          + f['rows_annotation_at_other_position'])
+    return sorted(agg.values(), key=lambda p: -p['bad_rows'])
+
+
+def _key_verdict(o: dict) -> list[str]:
+    c = o['collisions']
+    if not c['keys']:
+        return ['No key is shared by several variantIds.']
+    notes = []
+    same = c['same_position'] / c['keys']
+    if same > 0.9:
+        notes.append('Variants sharing a key are at the same position: one variant spelled two ways '
+                     '(see same_variant_up_to_chr_prefix), not keys handed out twice.')
+    elif same < 0.1:
+        notes.append('Variants sharing a key are at unrelated positions: keys were handed out twice from a '
+                     'stale high-water mark (overlapping runs, or the HPC annotations table out of step with '
+                     'ClickHouse). key_histogram shows which key ranges.')
+    else:
+        notes.append(f'{same:.0%} of shared keys join variants at the same position, the rest unrelated '
+                     'variants: more than one cause.')
+    sk = o.get('shared_keys_vs_annotations') or {}
+    if sk.get('keys'):
+        notes.append(f"For {sk['annotation_matches_one_variant']:,} of {sk['keys']:,} shared keys the annotation "
+                     'belongs to exactly one of the variants; the others are shown with that annotation.')
+    f = o.get('families') or {}
+    if f.get('loaded'):
+        notes.append(f"{f['affected']} of {f['loaded']} loaded families have genotype rows on a shared, orphan "
+                     'or mis-positioned key (affected_families.parquet).')
+    return notes
 
 
 def ch_check(cfg: dict) -> dict:

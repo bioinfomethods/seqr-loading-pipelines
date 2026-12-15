@@ -94,3 +94,31 @@ def test_query_id_guard(cfg):
 
 def test_ch_check(cfg):
     assert ch.ch_check(cfg)['passed']
+
+
+def test_running_queries_shows_this_tools_queries(cfg):
+    import threading
+    import time
+    t = threading.Thread(target=ch.hold_query, args=(cfg, 4), daemon=True)
+    t.start()
+    time.sleep(1.5)
+    running = ch.running_queries(cfg)
+    t.join()
+    assert any('sleep' in q['query'].lower() or q['elapsed_s'] >= 1 for q in running), running
+    assert not any(q['query'].startswith('SELECT query_id, user, round(elapsed)') for q in running)
+
+
+def test_key_diagnose(cfg, tmp_path):
+    d = ch.key_diagnose(cfg, str(tmp_path))
+    c = d['collisions']
+    # key 3 is shared by 1-300-G-A and 1-400-T-C: unrelated positions, so a stale allocation
+    assert c['keys'] == 1 and c['variantIds'] == 2 and c['same_position'] == 0
+    assert 'stale high-water mark' in d['reading'][0]
+    assert d['key_lookup_vs_annotations'] == {'rows': 4, 'no_annotation': 2, 'position_matches': 2,
+                                              'position_differs': 0}
+    assert sum(h.get('orphan_entry_keys', 0) for h in d['key_histogram']) == 1  # key 9
+    fams = {(f['family_guid']): f for f in pq.read_table(tmp_path / 'affected_families.parquet').to_pylist()}
+    assert set(fams) == {'F000001_x', 'F000002_y', 'F000004_w'}  # F000003_z collapsed away
+    assert fams['F000004_w']['rows_on_orphan_keys'] == 1
+    assert d['families']['affected'] == 1
+    assert (tmp_path / 'key_diagnose.json').exists()

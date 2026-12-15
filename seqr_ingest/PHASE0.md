@@ -53,7 +53,7 @@ account, set `export SBATCH_EXTRA="--partition=... --account=..."` for steps 1, 
 ```bash
 seqr_ingest/hpc/env_check.sh "$P0" \
     --vep-cache <the VEP cache directory the Hail pipeline uses> \
-    --s3-runs <S3 prefix holding the run directories, e.g. s3://mcri-seqr-dev-seqr-data/imports/...>
+    --s3-runs s3://mcri-seqr-dev-seqr-data/imports/GRCh38/SNV_INDEL/runs/
 ```
 
 It submits two 30-second SLURM jobs with the same name and `--dependency=singleton`, and waits for
@@ -164,7 +164,11 @@ The session is read-only, so this uses a long `SELECT`. Phase 4 repeats the test
 ## 4. Run directories from S3
 
 ```bash
-S3_RUNS=<S3 prefix holding the run directories>
+# The loader's layout is <CLICKHOUSE_DATA_DIR>/GRCh38/SNV_INDEL/runs/<run_id>/. The dev bucket is
+# the only one so far and stands in for prod. Use the runs/ prefix, not imports/ itself: imports/
+# also holds stray copies of runs, and a metadata.json directly under the pulled directory would
+# make runs-index treat the whole tree as one run.
+S3_RUNS=s3://mcri-seqr-dev-seqr-data/imports/GRCh38/SNV_INDEL/runs/
 # metadata and markers only: small, even for every run
 $S3 pull "$S3_RUNS" "$P0/runs-meta/" --exclude '*' \
     --include '*/metadata.json' --include '*/_SUCCESS' --include '*/_CLICKHOUSE_LOAD_SUCCESS'
