@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seqr-ingest"
+version = "0.1.0"
+description = "Hail-free SNV/indel ingest for MCRI seqr: phase 0 assumption checks"
+requires-python = ">=3.10"
+# Kept deliberately small: no Hail, no Spark. vcf_profile uses the standard library only.
+dependencies = [
+    "pyarrow>=14",
+    "duckdb>=1.1",
+    "clickhouse-driver>=0.2.9",  # same client and native protocol as the loader
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+seqr-ingest = "seqr_ingest.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "clickhouse: needs a ClickHouse server (set SEQR_INGEST_TEST_CLICKHOUSE=host:port)",
+]

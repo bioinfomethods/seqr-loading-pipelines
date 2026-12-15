@@ -1,0 +1,264 @@
+"""seqr-ingest command line.
+
+Phase 0 commands (assumption checks; none of them writes to ClickHouse):
+
+  profile-vcf      profile VCFs for the patterns that decide Hail parity
+  profile-summary  group many profiles into fixture pattern groups
+  inspect-run      check a run directory against the contract and the plan's assumptions
+  diff-runs        field-by-field diff of two run directories, by variantId
+  runs-index       index run directories; with --loaded-families, map the baseline to runs
+  ch               ClickHouse: check, baseline-export, hold-query, find-query (all read-only)
+  cache-stress     shard-cache stress test: writer | reader | compactor | verify | local
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+
+def _print_json(obj) -> None:
+    json.dump(obj, sys.stdout, indent=1, default=str)
+    sys.stdout.write('\n')
+
+
+def _write_json(obj, path: str | None) -> None:
+    if path:
+        with open(path, 'w') as fh:
+            json.dump(obj, fh, indent=1, default=str)
+
+
+def cmd_profile_vcf(a) -> int:
+    from seqr_ingest.vcf_profile import main_profile
+    paths = list(a.vcf)
+    if a.list:
+        with open(a.list) as fh:
+            lines = [ln.strip() for ln in fh if ln.strip() and not ln.startswith('#')]
+        if a.task_index is not None:
+            # one slice per array task: lines i, i+n, i+2n ... for n tasks
+            lines = lines[a.task_index::a.task_count]
+        paths += lines
+    if not paths:
+        print('no VCFs given', file=sys.stderr)
+        return 2
+    return main_profile(paths, a.out_dir, a.max_records, anonymise_output=a.anonymise)
+
+
+def cmd_profile_summary(a) -> int:
+    import glob
+    from seqr_ingest.vcf_profile import summarize, summary_markdown
+    paths = sorted(glob.glob(os.path.join(a.profile_dir, '*.profile.json')))
+    s = summarize(paths)
+    _write_json(s, a.json)
+    md = summary_markdown(s)
+    if a.markdown:
+        with open(a.markdown, 'w') as fh:
+            fh.write(md)
+    print(md)
+    return 0
+
+
+def cmd_inspect_run(a) -> int:
+    from seqr_ingest.run_dir import LEVELS, inspect_run, worst_level
+    worst = 'pass'
+    reports = []
+    for path in a.run_dir:
+        rep = inspect_run(path)
+        reports.append(rep)
+        worst = worst_level([{'level': worst}, {'level': rep['worst']}])
+        print(f"{rep['worst'].upper():5} {path}", file=sys.stderr)
+        for f in rep['findings']:
+            if LEVELS.index(f['level']) >= LEVELS.index(a.show):
+                print(f"   {f['level']:5} {f['code']}: {f['message']}", file=sys.stderr)
+    out = reports[0] if len(reports) == 1 else reports
+    _write_json(out, a.json)
+    if not a.json:
+        _print_json(out)
+    return 1 if worst == 'fail' else 0
+
+
+def cmd_diff_runs(a) -> int:
+    from seqr_ingest.run_diff import diff_runs, diff_text
+    rep = diff_runs(a.a, a.b, strict_order=a.strict_order, max_examples=a.examples)
+    _write_json(rep, a.json)
+    print(diff_text(rep))
+    return 0 if rep['identical'] else 1
+
+
+def cmd_runs_index(a) -> int:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from seqr_ingest.run_dir import index_runs, match_baseline
+    runs = index_runs(a.runs_root)
+    ok = [r for r in runs if not r.get('error')]
+    print(f'{len(runs)} run directories ({len(runs) - len(ok)} unreadable), '
+          f"{sum(r['has_clickhouse_success'] for r in ok)} with {'_CLICKHOUSE_LOAD_SUCCESS'}", file=sys.stderr)
+    if a.out:
+        pq.write_table(pa.Table.from_pylist([{k: v for k, v in r.items()} for r in ok]), a.out)
+    result = {'n_runs': len(runs), 'unreadable': [r for r in runs if r.get('error')]}
+    if a.loaded_families:
+        loaded = pq.read_table(a.loaded_families).to_pylist()
+        m = match_baseline(ok, loaded)
+        result['baseline'] = m['counts']
+        result['loaded_runs_with_no_family_in_clickhouse'] = m['loaded_runs_with_no_family_in_clickhouse']
+        if a.baseline_out:
+            pq.write_table(pa.Table.from_pylist(m['families']), a.baseline_out)
+        print(json.dumps(m['counts']), file=sys.stderr)
+        missing = [f for f in m['families'] if f['status'] == 'no_run']
+        for f in missing[:20]:
+            print(f"   no run for {f['project_guid']}/{f['family_guid']}/{f['sample_type']}", file=sys.stderr)
+        if a.suggest:
+            # the latest loaded runs per sample type: a small sample to download in full
+            by_type: dict = {}
+            for f in sorted(m['families'], key=lambda f: f['run_id'] or '', reverse=True):
+                if f['status'] == 'matched' and f['run_id'] not in by_type.setdefault(f['sample_type'], []):
+                    if len(by_type[f['sample_type']]) < a.suggest:
+                        by_type[f['sample_type']].append(f['run_id'])
+            result['suggested_runs'] = by_type
+            for st, ids in by_type.items():
+                for rid in ids:
+                    print(f'suggest\t{st}\t{rid}')
+    _write_json(result, a.json)
+    if not a.json:
+        _print_json(result)
+    return 0
+
+
+def _ch_cfg(a) -> dict:
+    from seqr_ingest.clickhouse import env_config
+    cfg = env_config()
+    for k in ('host', 'port', 'user', 'database'):
+        v = getattr(a, k, None)
+        if v is not None:
+            cfg[k] = v
+    return cfg
+
+
+def cmd_ch(a) -> int:
+    from seqr_ingest import clickhouse as ch
+    cfg = _ch_cfg(a)
+    if a.ch_cmd == 'check':
+        out = ch.ch_check(cfg)
+        _print_json(out)
+        return 0 if out['passed'] else 1
+    if a.ch_cmd == 'baseline-export':
+        m = ch.baseline_export(cfg, a.out_dir)
+        print(f"loaded families: {m['loaded_families']}, gt_stats rows: {m['gt_stats_rows']}, "
+              f"key_lookup rows: {m['key_checks']['key_lookup_rows']}", file=sys.stderr)
+        for f in m['findings']:
+            print(f"   {f['level']:5} {f['code']}: {f['message']}", file=sys.stderr)
+        print(f'wrote {a.out_dir}', file=sys.stderr)
+        return 1 if any(f['level'] == 'fail' for f in m['findings']) else 0
+    if a.ch_cmd == 'hold-query':
+        _print_json(ch.hold_query(cfg, a.seconds))
+        return 0
+    if a.ch_cmd == 'find-query':
+        _print_json(ch.find_query(cfg, a.query_id))
+        return 0
+    return 2
+
+
+def cmd_cache_stress(a) -> int:
+    from seqr_ingest import cache_stress as cs
+    if a.role == 'writer':
+        _print_json(cs.run_writer(a.root, a.id, a.duration, a.interval, a.rows, a.local_tmp))
+        return 0
+    if a.role == 'reader':
+        _print_json(cs.run_reader(a.root, a.id, a.duration, a.interval))
+        return 0
+    if a.role == 'compactor':
+        _print_json(cs.run_compactor(a.root, a.duration, a.interval, a.grace, a.min_shards))
+        return 0
+    if a.role == 'verify':
+        out = cs.verify(a.root)
+    else:
+        out = cs.run_local(a.root, a.writers, a.readers, a.duration, a.rows, a.interval, a.grace, a.min_shards)
+    _print_json(out)
+    return 0 if out.get('passed') else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog='seqr-ingest', description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    s = sub.add_parser('profile-vcf', help='profile VCFs')
+    s.add_argument('vcf', nargs='*')
+    s.add_argument('--list', help='file with one VCF path per line')
+    s.add_argument('--task-index', type=int, help='array task index: profile every Nth line of --list')
+    s.add_argument('--task-count', type=int, default=1)
+    s.add_argument('--out-dir', help='write <name>.<hash>.profile.json files here (default: print JSON)')
+    s.add_argument('--max-records', type=int, default=0, help='stop after N records (0 = whole file)')
+    s.add_argument('--anonymise', action='store_true', help='replace sample names, drop example locations')
+    s.set_defaults(func=cmd_profile_vcf)
+
+    s = sub.add_parser('profile-summary', help='group VCF profiles into fixture pattern groups')
+    s.add_argument('profile_dir')
+    s.add_argument('--json')
+    s.add_argument('--markdown')
+    s.set_defaults(func=cmd_profile_summary)
+
+    s = sub.add_parser('inspect-run', help='check run directories')
+    s.add_argument('run_dir', nargs='+')
+    s.add_argument('--json', help='write the full report here')
+    s.add_argument('--show', default='info', choices=['pass', 'info', 'warn', 'fail'],
+                   help='lowest finding level to print')
+    s.set_defaults(func=cmd_inspect_run)
+
+    s = sub.add_parser('diff-runs', help='diff two run directories by variantId')
+    s.add_argument('a')
+    s.add_argument('b')
+    s.add_argument('--json')
+    s.add_argument('--strict-order', action='store_true', help='compare set-valued lists in stored order')
+    s.add_argument('--examples', type=int, default=5)
+    s.set_defaults(func=cmd_diff_runs)
+
+    s = sub.add_parser('runs-index', help='index run directories and map the baseline to them')
+    s.add_argument('runs_root')
+    s.add_argument('--out', help='runs index parquet')
+    s.add_argument('--loaded-families', help='loaded_families.parquet from `ch baseline-export`')
+    s.add_argument('--baseline-out', help='parquet: each loaded family and the run that loaded it')
+    s.add_argument('--suggest', type=int, default=0, help='print the N latest loaded runs per sample type')
+    s.add_argument('--json')
+    s.set_defaults(func=cmd_runs_index)
+
+    s = sub.add_parser('ch', help='ClickHouse checks and baseline export (read-only)')
+    s.add_argument('--host')
+    s.add_argument('--port', type=int)
+    s.add_argument('--user')
+    s.add_argument('--database')
+    chs = s.add_subparsers(dest='ch_cmd', required=True)
+    chs.add_parser('check', help='connectivity, tables, and the query_id guard K2 relies on')
+    x = chs.add_parser('baseline-export', help='save loaded families, gt_stats, schema, key checks')
+    x.add_argument('out_dir')
+    x = chs.add_parser('hold-query', help='run one long query (tunnel-drop experiment)')
+    x.add_argument('--seconds', type=float, default=120)
+    x = chs.add_parser('find-query', help='is a query still running, and how did it end?')
+    x.add_argument('query_id')
+    s.set_defaults(func=cmd_ch)
+
+    s = sub.add_parser('cache-stress', help='shard-cache stress test')
+    s.add_argument('role', choices=['writer', 'reader', 'compactor', 'verify', 'local'])
+    s.add_argument('--root', required=True, help='test directory on the shared filesystem')
+    s.add_argument('--id', type=int, default=0)
+    s.add_argument('--duration', type=float, default=300)
+    s.add_argument('--interval', type=float, default=2.0, help='max seconds between operations')
+    s.add_argument('--rows', type=int, default=2000, help='rows per shard (writer)')
+    s.add_argument('--grace', type=float, default=180, help='compactor: seconds before deleting retired shards')
+    s.add_argument('--min-shards', type=int, default=8, help='compactor: merge when this many shards exist')
+    s.add_argument('--local-tmp', help='writer: node-local scratch for building shards')
+    s.add_argument('--writers', type=int, default=4, help='local: writer processes')
+    s.add_argument('--readers', type=int, default=2, help='local: reader processes')
+    s.set_defaults(func=cmd_cache_stress)
+    return p
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
+    return a.func(a)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
