@@ -1,0 +1,90 @@
+# Parity harness: the Hail pipeline as the reference
+
+Phase 1 replaces the Hail pipeline's VCF and genotype handling. The new code must give the same
+run directory as Hail for the same VCF and pedigree. This harness produces that reference.
+
+- `hail_golden.py` runs the real pipeline task (`RunPipelineTask`, the one production runs) on one
+  VCF in a throwaway data root, and keeps the run directory it writes.
+- `cases.tsv` lists the parity cases: a VCF, a sample type, and projects with their pedigrees.
+- `make_goldens.sh` rebuilds the golden runs for every case (or the named ones) into
+  `seqr_ingest/tests/golden/<case>/`. These are committed, so the comparison tests need no Hail.
+- `seqr_ingest.golden.assert_matches_golden(run_dir, case)` compares a run directory with a case's
+  golden run, using `diff-runs` keyed by `variantId`. The same check is available from the command
+  line: `seqr-ingest diff-runs tests/golden/<case> <run> --ignore golden-mocks`.
+
+## What is mocked, and so not compared
+
+Only what cannot run on a laptop or in CI is replaced. The columns that come from these mocks are
+`GOLDEN_MOCKED_COLUMNS` in `run_diff.py` (`--ignore golden-mocks`):
+
+| Mocked | Columns left out |
+|---|---|
+| VEP: every variant gets the pipeline's `MOCK_38_VEP_DATA` | the `sorted*Consequences` columns, `transcripts`, entries `geneIds` |
+| Reference data: the pipeline's small test tables | `predictions`, `populations`, `hgmd`, `screenRegionType`, entries `is_gnomad_gt_5_percent` |
+| ClinGen allele registry: off | `CAID` |
+
+Everything else is compared. That covers variant IDs and positions, `rsid`, liftover, filters, and
+every call field (`sampleId`, `gt`, `gq`, `ab`, `dp`), together with which variant and family rows
+exist at all. VEP and reference-data parity comes later, against real VEP output from HPC and the
+phase 2 reference export.
+
+The pipeline runs with MCRI's production settings: the five skippable validations each skipped by
+name (as in production run logs) and no sex and relatedness checks. Naming them matters, because
+`validations_to_skip=[ALL_VALIDATIONS]` would keep duplicate rows that production removes.
+
+## Running it
+
+It needs the pipeline's Python environment (Hail 0.2.136) and Java 11. From the
+`seqr-loading-pipelines` root:
+
+```bash
+export JAVA_HOME=/path/to/jdk-11
+PYTHON=/path/to/pipeline/venv/bin/python seqr_ingest/parity/make_goldens.sh          # all cases
+PYTHON=... seqr_ingest/parity/make_goldens.sh 1kg30_wgs                             # one case
+```
+
+One case takes about a minute. Rebuilding a golden run gives the same content
+(`diff-runs --strict-order` reports IDENTICAL).
+
+## The cases
+
+| Case | Input | Covers |
+|---|---|---|
+| `1kg30_wgs` | the pipeline's own `1kg_30variants.vcf` | a real-looking trio, with VCF_ID remapping |
+| `wes_gatk` | synthetic, GATK-like, one male | FILTER forms (PASS, `.`, one, two), rsids, missing and odd AD and GQ, the 32000 DP cap, contig recoding (`1` to `chr1`), chrX PAR and non-PAR, chrY, chrM, and what is dropped (no-call rows, `MT`, alt contigs, alts of 500 bp or more) |
+| `trio_dragen` | synthetic, DRAGEN-like trio plus one unrelated sample | multi-allelic splitting and min_rep, `*` alleles, phased calls, duplicate variants (which row wins), family filtering, a no-call member beside a non-ref one |
+| `lrs_clair3` | synthetic, Clair3-like | split-row halves, RefCall, phasing. See below |
+| `edge_ploidy` | synthetic, a male and a female | haploid calls on chrX, chrY and chrM, partial calls (`./1`, `1/.`) |
+
+The synthetic VCFs and pedigrees in `synthetic/` are written by `synthetic_vcfs.py`, which says
+beside every row what it is for. Change a case there, rerun it, then rerun `make_goldens.sh` for
+the case. The inputs are as bare as MCRI's pre-load cleanup leaves VCFs: no INFO, and only
+genotype FORMAT fields.
+
+**Clair3 and its `AF` field.** Clair3 declares FORMAT `AF` as `Number=1`, and `bcftools norm -m`
+leaves two values on split rows. Hail fails the whole VCF on that, although the pipeline never
+reads `AF`. `lrs_clair3.raw.vcf` keeps the broken field, and `lrs_clair3.vcf` is the same file
+without it. The golden is made from the second. `vcf_split` must give the same result from
+either (`tests/test_vcf_split.py`). It reads only GT, AD and GQ and ignores every other field.
+
+## vcf_split parity
+
+`seqr_ingest.vcf_split` writes the genotype half of a run: sites and family entries, with no keys
+and nothing that comes from annotation. `seqr_ingest.golden.split_differences(out_dir, case)`
+projects the golden run onto those columns and lists every difference. `tests/test_vcf_split.py`
+runs every case through it. Behaviours that only these goldens show (see the module docstring
+for the full list):
+
+- On split multi-allelic rows GQ is copied, never recomputed from PL, because PL is dropped
+  before the split.
+- Duplicate variants keep the first row: rows split from multi-allelic sites before bi-allelic
+  rows, even when the split row min-reps onto a later position. Non-ref counts are not used.
+- Partial calls are missing calls. A haploid `1` has `gt` 1.
+- Variants with no non-ref call (hom-ref only, RefCall) are still new variants, with no entries.
+- A missing `AD` value on a split allele makes both split AD values missing, so `dp` is 0.
+
+## Adding a case
+
+Add a line to `cases.tsv` and run `make_goldens.sh <name>`. **Use only public or synthetic data:**
+golden runs are committed. To cover a pattern found in MCRI VCFs (phase 0 profiling), write a
+small synthetic VCF that has the pattern; never copy patient records.

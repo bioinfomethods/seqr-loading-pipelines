@@ -1,0 +1,15 @@
+{
+ "vcf": "v03_pipeline/var/test/callsets/1kg_30variants.vcf",
+ "projects": {
+  "R0113_test_project": "v03_pipeline/var/test/pedigrees/test_pedigree_3_remap.tsv"
+ },
+ "sample_type": "WGS",
+ "run_id": "golden",
+ "mocked": [
+  "vep",
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "hail_version": "0.2.136-c32f88309ab0"
+}

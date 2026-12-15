@@ -1,0 +1,5 @@
+Project_GUID	Family_GUID	Family_ID	Individual_ID	Paternal_ID	Maternal_ID	Sex
+R0902_parity_trio	pt1_1	pt1	CHILD	FATHER	MOTHER	F
+R0902_parity_trio	pt1_1	pt1	FATHER			M
+R0902_parity_trio	pt1_1	pt1	MOTHER			F
+R0902_parity_trio	pt2_1	pt2	OTHER			M

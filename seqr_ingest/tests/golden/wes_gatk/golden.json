@@ -1,0 +1,15 @@
+{
+ "vcf": "seqr_ingest/parity/synthetic/wes_gatk.vcf",
+ "projects": {
+  "R0901_parity_wes": "seqr_ingest/parity/synthetic/wes_gatk.ped.tsv"
+ },
+ "sample_type": "WES",
+ "run_id": "golden",
+ "mocked": [
+  "vep",
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "hail_version": "0.2.136-c32f88309ab0"
+}

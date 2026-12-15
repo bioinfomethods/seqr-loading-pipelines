@@ -26,7 +26,7 @@ def cfg():
     db = f'seqr_ingest_test_{uuid.uuid4().hex[:8]}'
     admin = Client(host=host, port=int(port or 9000))
     admin.execute(f'CREATE DATABASE {db}')
-    q = lambda sql: admin.execute(sql.replace('DB.', f'{db}.'))  # noqa: E731
+    q = lambda sql: admin.execute(sql.replace('DB.', f'{db}.'))
     q("""CREATE TABLE DB.`GRCh38/SNV_INDEL/key_lookup` (variantId String, key UInt32)
          ENGINE = EmbeddedRocksDB PRIMARY KEY variantId""")
     q("""CREATE TABLE DB.`GRCh38/SNV_INDEL/annotations_memory` (key UInt32, xpos UInt64)

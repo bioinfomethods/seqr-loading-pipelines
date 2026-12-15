@@ -48,6 +48,7 @@ def cmd_profile_vcf(a) -> int:
 
 def cmd_profile_summary(a) -> int:
     import glob
+
     from seqr_ingest.vcf_profile import summarize, summary_markdown
     paths = sorted(glob.glob(os.path.join(a.profile_dir, '*.profile.json')))
     s = summarize(paths)
@@ -81,22 +82,45 @@ def cmd_inspect_run(a) -> int:
 
 def cmd_diff_runs(a) -> int:
     from seqr_ingest.run_diff import diff_runs, diff_text
-    rep = diff_runs(a.a, a.b, strict_order=a.strict_order, max_examples=a.examples)
+    rep = diff_runs(a.a, a.b, strict_order=a.strict_order, max_examples=a.examples, ignore=a.ignore)
     _write_json(rep, a.json)
     print(diff_text(rep))
     return 0 if rep['identical'] else 1
 
 
+def cmd_split_vcf(a) -> int:
+    import dataclasses
+
+    from seqr_ingest.vcf_split import VcfSplitError, read_pedigree, split_vcf
+
+    try:
+        projects = [read_pedigree(*p.split('=', 1)) for p in a.project]
+        summary = split_vcf(a.vcf, projects, a.sample_type, a.out)
+    except VcfSplitError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    rep = dataclasses.asdict(summary)
+    _write_json(rep, os.path.join(a.out, 'split_summary.json'))
+    if summary.ignored_format_fields:
+        print(f"ignored FORMAT fields: {', '.join(summary.ignored_format_fields)}", file=sys.stderr)
+    for project, fams in summary.missing_samples.items():
+        for fam, samples in fams.items():
+            print(f'warning: {project}/{fam} not loaded, samples missing from the VCF: {samples}', file=sys.stderr)
+    print(f'{summary.rows_read} rows -> {summary.sites} sites, {summary.entries} family entries; dropped {summary.dropped}')
+    return 0
+
+
 def cmd_runs_index(a) -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     from seqr_ingest.run_dir import index_runs, match_baseline
     runs = index_runs(a.runs_root)
     ok = [r for r in runs if not r.get('error')]
     print(f'{len(runs)} run directories ({len(runs) - len(ok)} unreadable), '
           f"{sum(r['has_clickhouse_success'] for r in ok)} with {'_CLICKHOUSE_LOAD_SUCCESS'}", file=sys.stderr)
     if a.out:
-        pq.write_table(pa.Table.from_pylist([{k: v for k, v in r.items()} for r in ok]), a.out)
+        pq.write_table(pa.Table.from_pylist([dict(r) for r in ok]), a.out)
     result = {'n_runs': len(runs), 'unreadable': [r for r in runs if r.get('error')]}
     if a.loaded_families:
         loaded = pq.read_table(a.loaded_families).to_pylist()
@@ -113,9 +137,9 @@ def cmd_runs_index(a) -> int:
             # the latest loaded runs per sample type: a small sample to download in full
             by_type: dict = {}
             for f in sorted(m['families'], key=lambda f: f['run_id'] or '', reverse=True):
-                if f['status'] == 'matched' and f['run_id'] not in by_type.setdefault(f['sample_type'], []):
-                    if len(by_type[f['sample_type']]) < a.suggest:
-                        by_type[f['sample_type']].append(f['run_id'])
+                ids = by_type.setdefault(f['sample_type'], [])
+                if f['status'] == 'matched' and f['run_id'] not in ids and len(ids) < a.suggest:
+                    ids.append(f['run_id'])
             result['suggested_runs'] = by_type
             for st, ids in by_type.items():
                 for rid in ids:
@@ -222,7 +246,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--json')
     s.add_argument('--strict-order', action='store_true', help='compare set-valued lists in stored order')
     s.add_argument('--examples', type=int, default=5)
+    s.add_argument('--ignore', action='append', default=[], metavar='TABLE.COLUMN',
+                   help="leave a column out (repeatable); 'golden-mocks' leaves out the columns a "
+                        'hail_golden.py run takes from its mocks')
     s.set_defaults(func=cmd_diff_runs)
+
+    s = sub.add_parser('split-vcf', help='VCF -> sites and family entries, as the Hail pipeline splits them')
+    s.add_argument('--vcf', required=True)
+    s.add_argument('--project', action='append', required=True, metavar='GUID=PEDIGREE_TSV')
+    s.add_argument('--sample-type', required=True, choices=['WES', 'WGS'])
+    s.add_argument('--out', required=True, help='directory for sites.parquet, entries.parquet, split_summary.json')
+    s.set_defaults(func=cmd_split_vcf)
 
     s = sub.add_parser('runs-index', help='index run directories and map the baseline to them')
     s.add_argument('runs_root')

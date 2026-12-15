@@ -73,12 +73,41 @@ def _norm(table: str, col: str, strict: bool, alias: str) -> str:
     return ref
 
 
-def diff_runs(path_a: str, path_b: str, strict_order: bool = False, max_examples: int = 5) -> dict:
+# Columns a golden run from parity/hail_golden.py takes from its mocks (VEP, the test reference
+# tables, no CAIDs): not a parity reference until real VEP and reference data are in place.
+GOLDEN_MOCKED_COLUMNS = (
+    'new_variants.CAID',
+    'new_variants.hgmd',
+    'new_variants.screenRegionType',
+    'new_variants.predictions',
+    'new_variants.populations',
+    'new_variants.sortedMotifFeatureConsequences',
+    'new_variants.sortedRegulatoryFeatureConsequences',
+    'new_variants.sortedTranscriptConsequences',
+    'new_transcripts.transcripts',
+    'new_entries.geneIds',
+    'new_entries.is_gnomad_gt_5_percent',
+)
+
+
+def _ignore_set(ignore) -> set[str]:
+    out = set()
+    for item in ignore or ():
+        out.update(GOLDEN_MOCKED_COLUMNS if item == 'golden-mocks' else [item])
+    return out
+
+
+def diff_runs(path_a: str, path_b: str, strict_order: bool = False, max_examples: int = 5,
+              ignore=()) -> dict:
+    """ignore: 'table.column' or 'column' (every table) to leave out; 'golden-mocks' stands for
+    GOLDEN_MOCKED_COLUMNS."""
+    ign = _ignore_set(ignore)
     con = duckdb.connect()
     ra, rb = RunDir.open(path_a), RunDir.open(path_b)
     ia = _normalised_views(con, ra, 'a')
     ib = _normalised_views(con, rb, 'b')
-    report = {'a': ra.path, 'b': rb.path, 'strict_order': strict_order, 'tables': {}, 'identical': True}
+    report = {'a': ra.path, 'b': rb.path, 'strict_order': strict_order, 'ignored': sorted(ign), 'tables': {},
+              'identical': True}
 
     for t, keys in JOIN_KEYS.items():
         tr: dict = {}
@@ -95,6 +124,8 @@ def diff_runs(path_a: str, path_b: str, strict_order: bool = False, max_examples
         if any(tr['unmapped_rows'].values()):
             report['identical'] = False
         ca, cb = _columns(con, f'a_{t}'), _columns(con, f'b_{t}')
+        ca = {c: v for c, v in ca.items() if c not in ign and f'{t}.{c}' not in ign}
+        cb = {c: v for c, v in cb.items() if c not in ign and f'{t}.{c}' not in ign}
         tr['only_in_a_columns'] = sorted(set(ca) - set(cb))
         tr['only_in_b_columns'] = sorted(set(cb) - set(ca))
         tr['type_differences'] = {c: {'a': ca[c], 'b': cb[c]} for c in sorted(set(ca) & set(cb)) if ca[c] != cb[c]}

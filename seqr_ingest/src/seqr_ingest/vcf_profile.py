@@ -654,7 +654,7 @@ def summarize(profile_paths: list[str]) -> dict:
 
 def summary_markdown(summary: dict) -> str:
     lines = [
-        f"# VCF profile summary\n",
+        "# VCF profile summary\n",
         f"{summary['n_profiles']} profiles, {summary['n_groups']} pattern groups, {len(summary['errors'])} errors.\n",
         'Choose at least one golden fixture from each group.\n',
         '| Group | VCFs | Caller | Ploidy X / Y (non-ref) | Multi-allelic | AD missing | Phased | Partial | Header issues | Example |',

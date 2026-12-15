@@ -1,0 +1,15 @@
+{
+ "vcf": "seqr_ingest/parity/synthetic/trio_dragen.vcf",
+ "projects": {
+  "R0902_parity_trio": "seqr_ingest/parity/synthetic/trio_dragen.ped.tsv"
+ },
+ "sample_type": "WGS",
+ "run_id": "golden",
+ "mocked": [
+  "vep",
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "hail_version": "0.2.136-c32f88309ab0"
+}

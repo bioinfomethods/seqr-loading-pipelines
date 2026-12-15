@@ -1,0 +1,15 @@
+{
+ "vcf": "seqr_ingest/parity/synthetic/lrs_clair3.vcf",
+ "projects": {
+  "R0903_parity_lrs": "seqr_ingest/parity/synthetic/lrs_clair3.ped.tsv"
+ },
+ "sample_type": "WGS",
+ "run_id": "golden",
+ "mocked": [
+  "vep",
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "hail_version": "0.2.136-c32f88309ab0"
+}

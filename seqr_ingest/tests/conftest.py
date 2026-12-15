@@ -87,7 +87,7 @@ def write_run(path: str, variants: list[dict], entries: list[dict], contract: in
         'callsets': ['/data/test.vcf.gz'], 'run_id': run_id or os.path.basename(path),
         'sample_type': entries[0]['sample_type'] if entries else 'WES',
         'project_guids': sorted({e['project_guid'] for e in entries}) or ['R0001_test'],
-        'family_samples': {f: samples for f in families},
+        'family_samples': dict.fromkeys(families, samples),
         'failed_family_samples': {},
     }
     if contract == 2:

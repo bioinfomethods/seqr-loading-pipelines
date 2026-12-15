@@ -1,0 +1,15 @@
+{
+ "vcf": "seqr_ingest/parity/synthetic/edge_ploidy.vcf",
+ "projects": {
+  "R0904_parity_edge": "seqr_ingest/parity/synthetic/edge_ploidy.ped.tsv"
+ },
+ "sample_type": "WGS",
+ "run_id": "golden",
+ "mocked": [
+  "vep",
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "hail_version": "0.2.136-c32f88309ab0"
+}

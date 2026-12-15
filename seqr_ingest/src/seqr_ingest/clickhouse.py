@@ -7,6 +7,7 @@ opened with readonly=2: queries can change settings but cannot write, create or 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -72,8 +73,8 @@ def _write_parquet_stream(client: Client, sql: str, columns: list[str], path: st
         nonlocal writer
         if not rows:
             return
-        cols = list(zip(*rows))
-        tbl = pa.table({c: list(v) for c, v in zip(columns, cols)})
+        cols = list(zip(*rows, strict=False))
+        tbl = pa.table({c: list(v) for c, v in zip(columns, cols, strict=False)})
         if writer is None:
             writer = pq.ParquetWriter(tmp, tbl.schema, compression='zstd')
         writer.write_table(tbl)
@@ -101,7 +102,7 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
     os.makedirs(os.path.join(out_dir, 'ddl'), exist_ok=True)
     client = connect(cfg)
     findings = []
-    add = lambda level, code, msg: findings.append({'level': level, 'code': code, 'message': msg})  # noqa: E731
+    add = lambda level, code, msg: findings.append({'level': level, 'code': code, 'message': msg})
     manifest: dict = {
         'exported_at': datetime.now(timezone.utc).isoformat(),
         'exported_from_host': socket.gethostname(),
@@ -141,7 +142,7 @@ def baseline_export(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str 
     _log('2/6 dictionaries')
     # 2. Dictionaries: status and memory (answers the gt_stats_dict RAM question)
     manifest['dictionaries'] = [
-        dict(zip(('name', 'status', 'type', 'element_count', 'bytes_allocated', 'last_exception'), r))
+        dict(zip(('name', 'status', 'type', 'element_count', 'bytes_allocated', 'last_exception'), r, strict=False))
         for r in client.execute(
             'SELECT name, toString(status), type, element_count, bytes_allocated, last_exception '
             'FROM system.dictionaries WHERE database = currentDatabase() ORDER BY name')]
@@ -247,7 +248,7 @@ def check_query_id_guard(cfg: dict, seconds: float = 8.0) -> dict:
     def run_first():
         try:
             connect(cfg).execute(_long_query(seconds), query_id=qid)
-        except Exception as e:  # noqa: BLE001 - reported, not raised
+        except Exception as e:
             first_error.append(str(e).splitlines()[0])
 
     th = threading.Thread(target=run_first)
@@ -282,7 +283,7 @@ def hold_query(cfg: dict, seconds: float) -> dict:
     try:
         connect(cfg, timeout=int(seconds) + 60).execute(_long_query(seconds), query_id=qid)
         return {'query_id': qid, 'client_saw': 'completed'}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         return {'query_id': qid, 'client_saw': f'{type(e).__name__}: {str(e).splitlines()[0][:200]}'}
 
 
@@ -291,10 +292,9 @@ def find_query(cfg: dict, query_id: str) -> dict:
     client = connect(cfg)
     running = client.execute(
         'SELECT elapsed, read_rows FROM system.processes WHERE query_id = %(q)s', {'q': query_id})
-    try:
+    # SYSTEM FLUSH LOGS needs a privilege; the log is flushed every few seconds anyway.
+    with contextlib.suppress(ServerException):
         client.execute('SYSTEM FLUSH LOGS')
-    except ServerException:
-        pass  # needs a privilege; the log is flushed every few seconds anyway
     try:
         log = [
             {'type': str(r[0]), 'event_time': str(r[1]), 'duration_ms': r[2], 'exception_code': r[3], 'exception': r[4]}
@@ -320,7 +320,7 @@ def running_queries(cfg: dict, all_clients: bool = False) -> list[dict]:
     where = '' if all_clients else "WHERE client_name LIKE '%seqr-ingest%'"
     return [
         dict(zip(('query_id', 'user', 'elapsed_s', 'read_rows', 'total_rows_approx', 'percent', 'memory',
-                  'written_rows', 'query'), r))
+                  'written_rows', 'query'), r, strict=False))
         for r in client.execute(
             'SELECT query_id, user, round(elapsed), read_rows, total_rows_approx, '
             'if(total_rows_approx > 0, round(100 * read_rows / total_rows_approx, 1), NULL), '
@@ -374,7 +374,7 @@ def key_diagnose(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str = D
         f'min(key), max(key) FROM {colliding}', settings=big)[0]
     out['collisions'] = dict(zip(
         ('keys', 'variantIds', 'max_variantIds_per_key', 'same_position', 'same_chromosome',
-         'same_variant_up_to_chr_prefix', 'min_key', 'max_key'), r))
+         'same_variant_up_to_chr_prefix', 'min_key', 'max_key'), r, strict=False))
 
     _log('2/5 where in the key range shared and orphan keys sit')
     hist: dict = {}
@@ -394,14 +394,14 @@ def key_diagnose(cfg: dict, out_dir: str, genome: str = GENOME, dataset: str = D
             f'countIf(a.key != 0 AND a.xpos != {xl}) '
             f'FROM {kl} AS l LEFT JOIN {am} AS a ON l.key = a.key', settings=big)[0]
         out['key_lookup_vs_annotations'] = dict(zip(
-            ('rows', 'no_annotation', 'position_matches', 'position_differs'), r))
+            ('rows', 'no_annotation', 'position_matches', 'position_differs'), r, strict=False))
         m = f'arrayCount(x -> {xx} = a.xpos, c.v)'
         r = client.execute(
             f'SELECT count(), countIf({m} = 1), countIf({m} = 0), countIf({m} > 1) '
             f'FROM {colliding} AS c LEFT JOIN {am} AS a ON c.key = a.key', settings=big)[0]
         out['shared_keys_vs_annotations'] = dict(zip(
             ('keys', 'annotation_matches_one_variant', 'annotation_matches_none',
-             'annotation_matches_several'), r))
+             'annotation_matches_several'), r, strict=False))
     else:
         out['key_lookup_vs_annotations'] = {'skipped': 'annotations_memory has no xpos column'}
 

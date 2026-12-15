@@ -16,6 +16,7 @@ Protocol (see the implementation plan, "Cache store" and "Scratch and NFS"):
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -86,10 +87,8 @@ class ShardCache:
             _fsync_dir(self.shards)
         finally:
             for p in (local, staged):
-                try:
+                with contextlib.suppress(FileNotFoundError):
                     os.unlink(p)
-                except FileNotFoundError:
-                    pass
         self.stats['publish'] += 1
         return name
 
@@ -104,7 +103,7 @@ class ShardCache:
         for attempt in range(4):
             try:
                 return pq.read_table(path, columns=columns)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 if not _is_retryable(e):
                     raise
                 if 'Stale' in str(e) or getattr(e, 'errno', None) == errno.ESTALE:

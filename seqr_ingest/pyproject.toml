@@ -9,6 +9,7 @@ description = "Hail-free SNV/indel ingest for MCRI seqr: phase 0 assumption chec
 requires-python = ">=3.10"
 # Kept deliberately small: no Hail, no Spark. vcf_profile uses the standard library only.
 dependencies = [
+    "cyvcf2>=0.31",  # vcf_split (htslib); imported only there
     "pyarrow>=14",
     "duckdb>=1.1",
     "clickhouse-driver>=0.2.9",  # same client and native protocol as the loader
@@ -28,3 +29,18 @@ testpaths = ["tests"]
 markers = [
     "clickhouse: needs a ClickHouse server (set SEQR_INGEST_TEST_CLICKHOUSE=host:port)",
 ]
+
+# Its own lint rules: the repository's pipeline rules forbid assert and print, which a pytest
+# suite and a CLI need. Ruff uses the nearest config, so this replaces them under seqr_ingest/.
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PERF", "RUF100"]
+# E501: the formatter decides line length, and schemas.py is generated.
+# PERF203/PERF401: per-item try/except is deliberate (NFS/GPFS races), and loops read better here.
+ignore = ["E501", "E731", "SIM108", "PERF203", "PERF401"]
+
+[tool.ruff.format]
+quote-style = "single"

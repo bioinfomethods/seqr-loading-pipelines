@@ -87,6 +87,7 @@ def test_schema_compared_to_pinned(make_run):
 
 def test_schema_drift_is_reported(tmp_path, make_run):
     import glob
+
     import pyarrow.parquet as pq
     run = make_run()
     f = glob.glob(f'{run}/new_variants.parquet/*.parquet')[0]

@@ -65,7 +65,7 @@ class RunDir:
     markers: list = field(default_factory=list)
 
     @classmethod
-    def open(cls, path: str) -> 'RunDir':
+    def open(cls, path: str) -> RunDir:
         rd = cls(path=os.path.abspath(path))
         meta = os.path.join(path, 'metadata.json')
         if os.path.isfile(meta):
@@ -149,7 +149,7 @@ def inspect_run(path: str) -> dict:
     rd = RunDir.open(path)
     fs: list[Finding] = []
     stats: dict = {}
-    add = lambda level, code, msg: fs.append(Finding(level, code, msg))  # noqa: E731
+    add = lambda level, code, msg: fs.append(Finding(level, code, msg))
 
     meta = rd.metadata
     if not meta:

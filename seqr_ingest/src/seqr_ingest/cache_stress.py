@@ -86,7 +86,7 @@ def run_reader(root: str, rid: int, duration: float, interval: float) -> dict:
         t0 = time.time()
         try:
             tbl = cache.read_all(columns=['variantId', 'payload'])
-        except Exception as e:  # noqa: BLE001 - a failed read is a finding, not a crash
+        except Exception as e:
             out['errors'].append(f'{type(e).__name__}: {str(e)[:200]}')
             time.sleep(interval)
             continue
@@ -99,7 +99,7 @@ def run_reader(root: str, rid: int, duration: float, interval: float) -> dict:
             ids = tbl['variantId'].to_pylist()
             payloads = tbl['payload'].to_pylist()
             current = set(ids)
-            for i, p in zip(ids, payloads):
+            for i, p in zip(ids, payloads, strict=False):
                 if i not in seen:
                     if p != _payload(i):
                         out['corrupt_rows'] += 1
@@ -132,7 +132,7 @@ def run_compactor(root: str, duration: float, interval: float, grace: float, min
                 out['compactions'] += 1
             out['merged'] += r['merged']
             out['deleted'] += r['deleted']
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             out['errors'].append(f'{type(e).__name__}: {str(e)[:200]}')
         time.sleep(interval)
     out['cache_stats'] = cache.stats
@@ -162,7 +162,7 @@ def verify(root: str) -> dict:
     actual = set(tbl['variantId'].to_pylist()) if tbl is not None else set()
     corrupt_final = 0
     if tbl is not None:
-        for i, p in zip(tbl['variantId'].to_pylist(), tbl['payload'].to_pylist()):
+        for i, p in zip(tbl['variantId'].to_pylist(), tbl['payload'].to_pylist(), strict=False):
             if p != _payload(i):
                 corrupt_final += 1
 
@@ -192,7 +192,7 @@ def verify(root: str) -> dict:
         'readers': sorted({r['host'] for r in readers}),
         'compactor': sorted({c['host'] for c in compactors}),
     }
-    leftovers = [n for n in os.listdir(os.path.join(root, 'cache', 'tmp'))]
+    leftovers = os.listdir(os.path.join(root, 'cache', 'tmp'))
     result = {
         'writes': len(writes),
         'expected_rows': len(expected),
@@ -255,11 +255,16 @@ def run_local(root: str, writers: int, readers: int, duration: float, rows: int,
     roles += [(f'reader-{r}', ['reader', '--id', str(r), '--interval', str(interval)]) for r in range(readers)]
     roles.append(('compactor', ['compactor', '--interval', str(max(interval, 0.5)), '--grace', str(grace),
                                 '--min-shards', str(min_shards)]))
-    procs = []
-    for name, args in roles:
-        log = open(os.path.join(logs, f'{name}.log'), 'w')
-        procs.append(subprocess.Popen(cmd + args + common, stdout=log, stderr=subprocess.STDOUT))
-    codes = [p.wait() for p in procs]
+    procs, log_files = [], []
+    try:
+        for name, args in roles:
+            log = open(os.path.join(logs, f'{name}.log'), 'w')  # noqa: SIM115 - held open while the role runs
+            log_files.append(log)
+            procs.append(subprocess.Popen(cmd + args + common, stdout=log, stderr=subprocess.STDOUT))
+        codes = [p.wait() for p in procs]
+    finally:
+        for log in log_files:
+            log.close()
     if any(codes):
         return {'passed': False, 'problems': [f'role exit codes {codes}']}
     return verify(root)
