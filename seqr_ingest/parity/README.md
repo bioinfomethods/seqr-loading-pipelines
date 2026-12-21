@@ -109,6 +109,24 @@ missing when VEP prints an integer, so an AlphaMissense score of exactly `1` is 
 variants (made on HPC with the production command, see the plan) replaces guesswork about what
 VEP and its plugins actually print.
 
+## Liftover parity
+
+`seqr_ingest.liftover` lifts each site's GRCh38 position with pyliftover and the pipeline's chain
+(`v03_pipeline/var/liftover/grch38_to_grch37.over.chain.gz`, shipped in the package as
+`seqr_ingest/data/`; a test checks the copy is identical) and keeps the GRCh37 contig only when it
+is standard (1-22, X, Y, M, without `chr`), as `exports/fields.py` does. Two checks:
+
+- `parity/liftover_hail.py positions` runs Hail's `hl.liftover` on every chain block edge of
+  chr1-22, X, Y, M (first and last base of each block and the bases either side) plus 200,000
+  random positions: 754k positions, 178k of them through - strand chains, 136k unmapped. All
+  matched. `tests/data/liftover/hail_grch38_to_grch37.tsv.gz` keeps every 15th row.
+- A position inside blocks of two chains is unmapped in Hail (htsjdk), and here. The pipeline's
+  chain has no such positions; `tests/data/liftover/overlap.chain` is a made-up one, with
+  Hail's answers beside it.
+
+The goldens' `liftedOverChrom`/`liftedOverPos` come from the real chain (not mocked), and
+`tests/test_liftover.py` checks every case through `vcf_split`.
+
 ## Adding a case
 
 Add a line to `cases.tsv` and run `make_goldens.sh <name>`. **Use only public or synthetic data:**

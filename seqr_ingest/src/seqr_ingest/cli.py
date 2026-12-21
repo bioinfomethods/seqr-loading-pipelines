@@ -150,6 +150,18 @@ def cmd_vep_transform(a) -> int:
     return 0
 
 
+def cmd_liftover(a) -> int:
+    from seqr_ingest.liftover import DEFAULT_CHAIN, LiftoverError, liftover_file
+
+    try:
+        n = liftover_file(a.sites, a.out, a.chain or DEFAULT_CHAIN)
+    except LiftoverError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    print(f'{n} variants')
+    return 0
+
+
 def cmd_runs_index(a) -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -311,6 +323,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--out', required=True)
     s.add_argument('--refseq-map', help='TSV of Ensembl transcript ID -> RefSeq ID (default: none)')
     s.set_defaults(func=cmd_vep_transform)
+
+    s = sub.add_parser('liftover', help='sites -> liftedOverChrom/liftedOverPos (GRCh37), as the Hail pipeline lifts them')
+    s.add_argument('--sites', required=True, help='sites.parquet from split-vcf')
+    s.add_argument('--out', required=True)
+    s.add_argument('--chain', help="GRCh38 -> GRCh37 chain (default: the pipeline's, shipped with seqr-ingest)")
+    s.set_defaults(func=cmd_liftover)
 
     s = sub.add_parser('runs-index', help='index run directories and map the baseline to them')
     s.add_argument('runs_root')

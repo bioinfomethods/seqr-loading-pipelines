@@ -10,6 +10,8 @@ requires-python = ">=3.10"
 # Kept deliberately small: no Hail, no Spark. vcf_profile uses the standard library only.
 dependencies = [
     "cyvcf2>=0.31",  # vcf_split (htslib); imported only there
+    "numpy>=1.24",  # vcf_split, vep_transform
+    "pyliftover>=0.4.1",  # liftover (chain lookups; reads only the file it is given)
     "pyarrow>=14",
     "duckdb>=1.1",
     "clickhouse-driver>=0.2.9",  # same client and native protocol as the loader
@@ -23,6 +25,11 @@ seqr-ingest = "seqr_ingest.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# The pipeline's GRCh38 -> GRCh37 chain (v03_pipeline/var/liftover), copied so an installed
+# package has it; tests/test_liftover.py checks the copy is identical.
+seqr_ingest = ["data/*.chain.gz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

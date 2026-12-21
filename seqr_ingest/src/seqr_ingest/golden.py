@@ -111,6 +111,15 @@ def split_differences(out_dir: str, case: str, limit: int = 20) -> list[str]:
 
 # --- VEP parity ------------------------------------------------------------------------------------
 
+def golden_liftover(case: str) -> dict[str, tuple[str | None, int | None]]:
+    """variantId -> (liftedOverChrom, liftedOverPos) in a golden run."""
+    t = _read_parquet_dir(os.path.join(GOLDEN_ROOT, case, 'new_variants.parquet'))
+    return {
+        r['variantId']: (r['liftedOverChrom'], r['liftedOverPos'])
+        for r in t.select(['variantId', 'liftedOverChrom', 'liftedOverPos']).to_pylist()
+    }
+
+
 VEP_COLUMNS = {
     'new_variants': (
         'sortedTranscriptConsequences',
