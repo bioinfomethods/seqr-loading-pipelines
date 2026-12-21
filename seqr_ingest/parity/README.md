@@ -55,6 +55,7 @@ One case takes about a minute. Rebuilding a golden run gives the same content
 | `trio_dragen` | synthetic, DRAGEN-like trio plus one unrelated sample | multi-allelic splitting and min_rep, `*` alleles, phased calls, duplicate variants (which row wins), family filtering, a no-call member beside a non-ref one |
 | `lrs_clair3` | synthetic, Clair3-like | split-row halves, RefCall, phasing. See below |
 | `edge_ploidy` | synthetic, a male and a female | haploid calls on chrX, chrY and chrM, partial calls (`./1`, `1/.`) |
+| `vep_synth` | synthetic, one sample, with a VEP fixture | the VEP transform: transcript ranking and ties, LoF (HC, LC filters, NAGNAG), SpliceRegion, UTRAnnotator, exon/intron, MANE, AlphaMissense, motif and regulatory features, intergenic and upstream-only variants |
 
 The synthetic VCFs and pedigrees in `synthetic/` are written by `synthetic_vcfs.py`, which says
 beside every row what it is for. Change a case there, rerun it, then rerun `make_goldens.sh` for
@@ -79,9 +80,34 @@ for the full list):
   before the split.
 - Duplicate variants keep the first row: rows split from multi-allelic sites before bi-allelic
   rows, even when the split row min-reps onto a later position. Non-ref counts are not used.
+  This is the rule when each skippable validation is named (upstream's setting and the
+  goldens'). MCRI's Hail runs pass `--validations-to-skip all`, which skips the de-duplication
+  at import; duplicates are then removed later (`get_callset_mt`), and the winner differs in
+  one case: a split row that min-reps onto a bi-allelic row at a later position loses to it
+  (trio_dragen `2-2012001-A-T`; the same-position duplicates agree). Reproduce with
+  `hail_golden.py ... --validations-to-skip all`.
 - Partial calls are missing calls. A haploid `1` has `gt` 1.
 - Variants with no non-ref call (hom-ref only, RefCall) are still new variants, with no entries.
 - A missing `AD` value on a split allele makes both split AD values missing, so `dp` is 0.
+
+## VEP parity
+
+VEP cannot run here, so a case may name a **VEP fixture** (fifth column of `cases.tsv`): VEP JSON
+lines, one per variant. `fake_vep.py` stands in for the VEP command and answers from the
+fixture. For the golden, the harness writes the production `vep-GRCh38.json` with only its
+`command` replaced, so the real `hl.vep` writes the input, runs the command and parses the JSON
+with the production schema. That golden's VEP columns are then compared; its `golden.json`
+no longer lists `vep` as mocked.
+
+The new code runs the same way: `seqr-ingest vep-run` with the same config (fake command)
+feeds the same input, and `vep-transform` must give the golden's columns
+(`golden.vep_differences`, `tests/test_vep_transform.py`). Findings from probing Hail's JSON
+import are in the `vep_transform` docstring. The most surprising one: a float field is
+missing when VEP prints an integer, so an AlphaMissense score of exactly `1` is lost.
+
+`vep_synth`'s fixture is hand-written VEP 110 JSON. A fixture of **real** VEP output for public
+variants (made on HPC with the production command, see the plan) replaces guesswork about what
+VEP and its plugins actually print.
 
 ## Adding a case
 

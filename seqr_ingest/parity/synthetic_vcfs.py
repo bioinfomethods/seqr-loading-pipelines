@@ -16,6 +16,7 @@ All data is invented: no positions, alleles or calls come from real samples.
 
 from __future__ import annotations
 
+import json
 import os
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'synthetic')
@@ -375,12 +376,252 @@ def edge_ploidy() -> None:
     )
 
 
+def _tc(gene='ENSG00000000001', tx='ENST00000000001', biotype='protein_coding', terms=('missense_variant',), **kw):
+    """One VEP transcript consequence, with only the keys VEP would write."""
+    return {'gene_id': gene, 'transcript_id': tx, 'biotype': biotype, 'consequence_terms': list(terms), **kw}
+
+
+UTR_ANNOTATION = {
+    'type': 'uAUG_gained',
+    'KozakContext': 'GCCATGG',
+    'KozakStrength': 'Strong',
+    'DistanceToCDS': 41,  # numbers come as JSON integers: Hail makes them strings, then parses
+    'CapDistanceToStart': '12',
+    'DistanceToStop': 'NA',
+    'Evidence': 'True',
+    'AltStop': 'True',
+    'AltStopDistanceToCDS': '-3',
+    'FrameWithCDS': 'outOfFrame',
+    'StartDistanceToCDS': '+7',
+    'newSTOPDistanceToCDS': '',
+    'alt_type': 'uORF',
+    'alt_type_length': '33',
+    'ref_StartDistanceToCDS': '007',
+    'ref_type': 'oORF',
+    'ref_type_length': '3.5',
+}
+
+
+def vep_synth() -> None:
+    """One sample, het everywhere, and a VEP fixture written to exercise the VEP transform.
+
+    The genotypes are dull on purpose: every variant has an entry, so geneIds is compared for
+    each. The fixture is VEP 110 JSON as the production command emits it (5utr already renamed
+    fiveutr by its sed).
+    """
+    fmt = ['GT', 'AD', 'GQ']
+    variants = []  # (pos, ref, alt, vep record without input, comment)
+    tc = _tc
+    variants += [
+        (
+            4001000,
+            'A',
+            'G',
+            {
+                'most_severe_consequence': 'missense_variant',
+                'transcript_consequences': [
+                    tc(tx='ENST01', biotype='processed_transcript', terms=['non_coding_transcript_exon_variant']),
+                    tc(
+                        tx='ENST02',
+                        terms=['missense_variant', 'splice_region_variant'],
+                        canonical=1,
+                        mane_select='NM_000001.1',
+                        mane_plus_clinical='NM_000002.1',
+                        hgvsc='ENST02:c.10A>G',
+                        hgvsp='ENSP02:p.Lys4Arg',
+                        amino_acids='K/R',
+                        codons='aAa/aGa',
+                        exon='2/5',
+                        am_pathogenicity=0.8731,
+                    ),
+                    tc(tx='ENST03', terms=['missense_variant'], exon='2/4', am_pathogenicity=1),
+                    tc(
+                        tx='ENST04',
+                        biotype='nonsense_mediated_decay',
+                        terms=['missense_variant', 'NMD_transcript_variant'],
+                        canonical=1,
+                    ),
+                    tc(tx='ENST05', terms=['intron_variant'], intron='1/4', canonical=1),
+                    tc(tx='ENST06', terms=['intron_variant'], intron='1/3'),
+                    tc(tx='ENST07', terms=['upstream_gene_variant']),
+                    tc(gene='ENSG00000000002', tx='ENST08', biotype='lncRNA', terms=['intron_variant'], canonical=1),
+                ],
+            },
+            'ranking: coding/most severe/canonical, ties stay in VEP order, upstream dropped, am 1 (integer) is lost',
+        ),
+        (
+            4002000,
+            'C',
+            'T',
+            {
+                'most_severe_consequence': 'stop_gained',
+                'transcript_consequences': [
+                    tc(tx='ENST11', terms=['stop_gained'], canonical=1, lof='HC', lof_flags='NAGNAG_SITE'),
+                    tc(tx='ENST12', terms=['stop_gained'], lof='LC', lof_filter='END_TRUNC&INCOMPLETE_CDS'),
+                    tc(tx='ENST13', terms=['stop_gained'], lof='LC', lof_filter='5UTR_SPLICE,3UTR_SPLICE'),
+                    tc(tx='ENST14', terms=['stop_gained'], lof='LC'),
+                    tc(
+                        tx='ENST15',
+                        terms=['stop_gained'],
+                        lof='HC',
+                        lof_filter='SMALL_INTRON',
+                        lof_flags='PHYLOCSF_WEAK',
+                    ),
+                ],
+            },
+            'LoF: NAGNAG flag, LC filters split on & and comma, LC without filter, HC filter ignored',
+        ),
+        (
+            4003000,
+            'G',
+            'GA',
+            {
+                'most_severe_consequence': 'frameshift_variant',
+                'transcript_consequences': [
+                    tc(
+                        tx='ENST21',
+                        terms=['frameshift_variant', 'splice_region_variant'],
+                        exon='2-3/10',
+                        canonical=1,
+                        spliceregion=['extended_intronic_splice_region_variant', 'splice_donor_region_variant'],
+                    ),
+                    tc(
+                        tx='ENST22',
+                        terms=['intron_variant'],
+                        intron='4/9',
+                        spliceregion=['splice_polypyrimidine_tract_variant'],
+                    ),
+                ],
+            },
+            'exon range 2-3/10 (index lost), SpliceRegion plugin values',
+        ),
+        (
+            4004000,
+            'T',
+            'C',
+            {
+                'most_severe_consequence': '5_prime_UTR_variant',
+                'transcript_consequences': [
+                    tc(
+                        tx='ENST31',
+                        terms=['5_prime_UTR_variant'],
+                        canonical=1,
+                        existing_uorfs=2,
+                        existing_inframe_oorfs=0,
+                        existing_outofframe_oorfs=1,
+                        fiveutr_consequence='5_prime_UTR_premature_start_codon_gain_variant',
+                        fiveutr_annotation={'1': UTR_ANNOTATION, '2': {**UTR_ANNOTATION, 'type': 'second'}},
+                    ),
+                    tc(
+                        tx='ENST32',
+                        terms=['5_prime_UTR_variant'],
+                        fiveutr_consequence='5_prime_UTR_uORF_frameshift_variant',
+                        fiveutr_annotation={'1': {**UTR_ANNOTATION, 'Evidence': 'NA', 'KozakStrength': None}},
+                    ),
+                ],
+            },
+            'UTRAnnotator: only annotation "1" is kept, number parsing, Evidence True/NA',
+        ),
+        (
+            4005000,
+            'A',
+            'T',
+            {
+                'most_severe_consequence': 'upstream_gene_variant',
+                'transcript_consequences': [
+                    tc(tx='ENST41', terms=['upstream_gene_variant']),
+                    tc(tx='ENST42', terms=['downstream_gene_variant']),
+                ],
+                'regulatory_feature_consequences': [
+                    {
+                        'regulatory_feature_id': 'ENSR02',
+                        'biotype': 'promoter',
+                        'consequence_terms': ['regulatory_region_variant'],
+                    },
+                    {
+                        'regulatory_feature_id': 'ENSR01',
+                        'biotype': 'CTCF_binding_site',
+                        'consequence_terms': ['regulatory_region_variant', 'regulatory_region_ablation'],
+                    },
+                    {'regulatory_feature_id': 'ENSR03', 'biotype': 'enhancer', 'consequence_terms': []},
+                ],
+                'motif_feature_consequences': [
+                    {'motif_feature_id': 'ENSM02', 'consequence_terms': ['TF_binding_site_variant']},
+                    {'motif_feature_id': 'ENSM01', 'consequence_terms': ['TF_binding_site_variant', 'TFBS_ablation']},
+                ],
+            },
+            'only up/downstream transcripts: empty list; regulatory and motif features sorted by term',
+        ),
+        (
+            4006000,
+            'C',
+            'G',
+            {
+                'most_severe_consequence': 'intergenic_variant',
+                'intergenic_consequences': [{'consequence_terms': ['intergenic_variant']}],
+            },
+            'intergenic: no transcript list at all',
+        ),
+        (
+            4007000,
+            'G',
+            'A',
+            {
+                'most_severe_consequence': 'synonymous_variant',
+                'transcript_consequences': [
+                    tc(tx='ENST61', terms=['synonymous_variant'], canonical=1),
+                    tc(gene=None, tx='ENST62', biotype='misc_RNA', terms=['non_coding_transcript_exon_variant']),
+                    tc(tx='ENST63', terms=['synonymous_variant']),
+                ],
+            },
+            'a transcript without gene_id; duplicate gene IDs in geneIds',
+        ),
+        (
+            4008000,
+            'T',
+            'A',
+            {
+                'most_severe_consequence': 'splice_donor_variant',
+                'transcript_consequences': [
+                    tc(
+                        tx='ENST71',
+                        biotype='lncRNA',
+                        terms=['splice_donor_variant', 'non_coding_transcript_variant'],
+                        canonical=1,
+                    ),
+                    tc(gene='ENSG00000000003', tx='ENST72', terms=['intron_variant']),
+                ],
+            },
+            'most severe on a non-coding transcript (ranks 5 to 8)',
+        ),
+        (
+            4009000,
+            'C',
+            'A',
+            {
+                'most_severe_consequence': 'missense_variant',
+                'transcript_consequences': [],
+                'regulatory_feature_consequences': [],
+                'motif_feature_consequences': [],
+            },
+            'empty lists from VEP',
+        ),
+    ]
+    rows = [('chr1', pos, '.', ref, alt, 'PASS', ['0/1:5,5:40'], c) for pos, ref, alt, _v, c in variants]
+    _write_vcf('vep_synth.vcf', fmt, ['VS_1'], rows)
+    _write_pedigree('vep_synth.ped.tsv', 'R0905_parity_vep', [('pv1_1', 'VS_1', '', '', 'F')], False)
+    with open(os.path.join(OUT, 'vep_synth.vep.jsonl'), 'w') as f:
+        for pos, ref, alt, rec, _c in variants:
+            f.write(json.dumps({'input': f'chr1\t{pos}\t.\t{ref}\t{alt}', **rec}) + '\n')
+
+
 def main() -> None:
     os.makedirs(OUT, exist_ok=True)
     wes_gatk()
     trio_dragen()
     lrs_clair3()
     edge_ploidy()
+    vep_synth()
 
 
 if __name__ == '__main__':

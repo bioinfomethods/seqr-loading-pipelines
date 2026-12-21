@@ -8,6 +8,9 @@ differences against the Hail run for the same VCF.
 
 from __future__ import annotations
 
+import json
+import os
+
 import duckdb
 
 from seqr_ingest.run_dir import RunDir
@@ -75,33 +78,54 @@ def _norm(table: str, col: str, strict: bool, alias: str) -> str:
 
 # Columns a golden run from parity/hail_golden.py takes from its mocks (VEP, the test reference
 # tables, no CAIDs): not a parity reference until real VEP and reference data are in place.
-GOLDEN_MOCKED_COLUMNS = (
-    'new_variants.CAID',
-    'new_variants.hgmd',
-    'new_variants.screenRegionType',
-    'new_variants.predictions',
-    'new_variants.populations',
-    'new_variants.sortedMotifFeatureConsequences',
-    'new_variants.sortedRegulatoryFeatureConsequences',
-    'new_variants.sortedTranscriptConsequences',
-    'new_transcripts.transcripts',
-    'new_entries.geneIds',
-    'new_entries.is_gnomad_gt_5_percent',
-)
+# Columns that come from each thing a golden run mocks (golden.json 'mocked'). The GENCODE to
+# RefSeq map is mocked empty, which the new code is given too, so it hides nothing.
+MOCKED_COLUMNS = {
+    'vep': (
+        'new_variants.sortedMotifFeatureConsequences',
+        'new_variants.sortedRegulatoryFeatureConsequences',
+        'new_variants.sortedTranscriptConsequences',
+        'new_transcripts.transcripts',
+        'new_entries.geneIds',
+    ),
+    'reference_datasets': (
+        'new_variants.hgmd',
+        'new_variants.screenRegionType',
+        'new_variants.predictions',
+        'new_variants.populations',
+        'new_entries.is_gnomad_gt_5_percent',
+    ),
+    'caids': ('new_variants.CAID',),
+    'gencode_refseq': (),
+}
+GOLDEN_MOCKED_COLUMNS = tuple(c for cols in MOCKED_COLUMNS.values() for c in cols)
 
 
-def _ignore_set(ignore) -> set[str]:
+def golden_mocked_columns(run_dir: str) -> tuple[str, ...]:
+    """The mocked columns of a golden run, from its golden.json; all of them if it has none."""
+    path = os.path.join(run_dir, 'golden.json')
+    if not os.path.exists(path):
+        return GOLDEN_MOCKED_COLUMNS
+    with open(path) as fh:
+        mocked = json.load(fh).get('mocked', list(MOCKED_COLUMNS))
+    return tuple(c for m in mocked for c in MOCKED_COLUMNS.get(m, ()))
+
+
+def _ignore_set(ignore, golden_dir: str | None = None) -> set[str]:
     out = set()
     for item in ignore or ():
-        out.update(GOLDEN_MOCKED_COLUMNS if item == 'golden-mocks' else [item])
+        if item == 'golden-mocks':
+            out.update(golden_mocked_columns(golden_dir) if golden_dir else GOLDEN_MOCKED_COLUMNS)
+        else:
+            out.add(item)
     return out
 
 
 def diff_runs(path_a: str, path_b: str, strict_order: bool = False, max_examples: int = 5,
               ignore=()) -> dict:
     """ignore: 'table.column' or 'column' (every table) to leave out; 'golden-mocks' stands for
-    GOLDEN_MOCKED_COLUMNS."""
-    ign = _ignore_set(ignore)
+    the columns path_a's golden.json says were mocked (all of GOLDEN_MOCKED_COLUMNS without one)."""
+    ign = _ignore_set(ignore, path_a)
     con = duckdb.connect()
     ra, rb = RunDir.open(path_a), RunDir.open(path_b)
     ia = _normalised_views(con, ra, 'a')

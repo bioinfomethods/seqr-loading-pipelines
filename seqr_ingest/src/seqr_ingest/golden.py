@@ -21,7 +21,7 @@ def cases() -> list[dict]:
         for line in fh:
             if not line.strip() or line.startswith('#'):
                 continue
-            name, vcf, sample_type, projects = line.rstrip('\n').split('\t')
+            name, vcf, sample_type, projects, *rest = line.rstrip('\n').split('\t')
             out.append(
                 {
                     'name': name,
@@ -29,6 +29,7 @@ def cases() -> list[dict]:
                     'sample_type': sample_type,
                     'projects': dict(p.split('=', 1) for p in projects.split(',')),
                     'golden': os.path.abspath(os.path.join(GOLDEN_ROOT, name)),
+                    'vep_fixture': rest[0] if rest and rest[0] else None,
                 }
             )
     return out
@@ -105,4 +106,43 @@ def split_differences(out_dir: str, case: str, limit: int = 20) -> list[str]:
                 out.extend(f'{name}: {k} {c}: got {g[k].get(c)!r} want {w[k][c]!r}' for c in cols)
         if len(got) != len(g):
             out.append(f'{name}: {len(got) - len(g)} duplicate rows in output')
+    return out[:limit] + ([f'... {len(out) - limit} more'] if len(out) > limit else [])
+
+
+# --- VEP parity ------------------------------------------------------------------------------------
+
+VEP_COLUMNS = {
+    'new_variants': (
+        'sortedTranscriptConsequences',
+        'sortedMotifFeatureConsequences',
+        'sortedRegulatoryFeatureConsequences',
+    ),
+    'new_transcripts': ('transcripts',),
+    'new_entries': ('geneIds',),
+}
+
+
+def golden_vep_rows(case: str) -> dict[str, dict]:
+    """variantId -> the golden run's VEP-derived columns."""
+    root = os.path.join(GOLDEN_ROOT, case)
+    variants = _read_parquet_dir(os.path.join(root, 'new_variants.parquet')).to_pylist()
+    vid = {v['key']: v['variantId'] for v in variants}
+    out = {v['variantId']: {c: v[c] for c in VEP_COLUMNS['new_variants']} for v in variants}
+    for t in _read_parquet_dir(os.path.join(root, 'new_transcripts.parquet')).to_pylist():
+        out[vid[t['key']]]['transcripts'] = t['transcripts']
+    for e in _read_parquet_dir(os.path.join(root, 'new_entries.parquet')).to_pylist():
+        out[vid[e['key']]]['geneIds'] = e['geneIds']
+    return out
+
+
+def vep_differences(vep_parquet: str, case: str, limit: int = 30) -> list[str]:
+    """Differences between vep_transform output and a golden run made with a VEP fixture."""
+    got = {r['variantId']: r for r in _read_parquet_dir(vep_parquet).to_pylist()}
+    want = golden_vep_rows(case)
+    out = [f'missing {k}' for k in sorted(want.keys() - got.keys())]
+    out += [f'unexpected {k}' for k in sorted(got.keys() - want.keys())]
+    for k in sorted(want.keys() & got.keys()):
+        for col, w in want[k].items():
+            if got[k].get(col) != w:
+                out.append(f'{k} {col}:\n    got  {got[k].get(col)!r}\n    want {w!r}')
     return out[:limit] + ([f'... {len(out) - limit} more'] if len(out) > limit else [])

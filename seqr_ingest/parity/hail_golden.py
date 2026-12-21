@@ -9,9 +9,9 @@ directory it writes is what MCRI's pipeline would write for the same VCF and ped
 output is a legacy (keyed) run directory: compare it with `seqr-ingest diff-runs`.
 
 Only what cannot run here is replaced:
-- VEP: every variant gets the pipeline's own mock VEP record (MOCK_38_VEP_DATA). Fields that
-  come from VEP (transcripts, consequences, gene IDs) are therefore not a parity reference for
-  real VEP output; genotype, position and variant-ID fields are.
+- VEP: every variant gets the pipeline's own mock VEP record (MOCK_38_VEP_DATA), so fields that
+  come from VEP are not compared. With --vep-fixture the real hl.vep runs instead, against
+  fake_vep.py answering from a fixture of VEP JSON, and the VEP fields are compared.
 - reference data: the pipeline's small test tables (v03_pipeline/var/test/reference_datasets),
   so most populations and predictions are missing.
 - the ClinGen allele registry (no CAIDs) and the GENCODE to RefSeq map (empty).
@@ -27,6 +27,7 @@ directory: run it with `PYTHONPATH=.` from seqr-loading-pipelines.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -53,9 +54,40 @@ def _set_data_root(root: str) -> None:
     os.environ['CLINGEN_ALLELE_REGISTRY_PASSWORD'] = ''
 
 
-def run(vcf: str, projects: dict[str, str], sample_type: str, out: str, run_id: str, keep_root: bool) -> dict:
+def _write_fake_vep_config(fixture: str) -> None:
+    """The production VEP config with its command replaced by fake_vep.py over a fixture.
+
+    The real hl.vep then runs: Hail writes the VEP input, runs the command, and parses the JSON
+    with the production schema, so the golden's VEP columns are Hail's transform of the fixture.
+    """
+    with open('v03_pipeline/var/vep/GRCh38/vep-GRCh38.json') as fh:
+        config = json.load(fh)
+    config['command'] = [
+        sys.executable,
+        os.path.abspath(os.path.join(os.path.dirname(__file__), 'fake_vep.py')),
+        os.path.abspath(fixture),
+    ]
+    config['env'] = {}
+    path = os.path.join(os.environ['VEP_REFERENCE_DATASETS_DIR'], 'GRCh38', 'vep-GRCh38.json')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as fh:
+        json.dump(config, fh)
+
+
+def run(
+    vcf: str,
+    projects: dict[str, str],
+    sample_type: str,
+    out: str,
+    run_id: str,
+    keep_root: bool,
+    vep_fixture: str | None = None,
+    validations_to_skip: list[str] | None = None,
+) -> dict:
     root = tempfile.mkdtemp(prefix='hail_golden_')
     _set_data_root(root)
+    if vep_fixture:
+        _write_fake_vep_config(vep_fixture)
 
     from unittest.mock import patch
 
@@ -98,14 +130,23 @@ def run(vcf: str, projects: dict[str, str], sample_type: str, out: str, run_id: 
         sample_type=stype,
         callset_path=os.path.abspath(vcf),
         project_guids=list(projects),
-        validations_to_skip=[f.__name__ for f in SKIPPABLE_VALIDATIONS],
+        validations_to_skip=(
+            validations_to_skip
+            if validations_to_skip is not None
+            else [f.__name__ for f in SKIPPABLE_VALIDATIONS]
+        ),
         skip_check_sex_and_relatedness=True,
         skip_expect_tdr_metrics=True,
         run_id=run_id,
         attempt_id=0,
     )
+    vep_patch = (
+        contextlib.nullcontext()
+        if vep_fixture
+        else patch('v03_pipeline.lib.vep.hl.vep', side_effect=lambda ht, **_: ht.annotate(vep=MOCK_38_VEP_DATA))
+    )
     with (
-        patch('v03_pipeline.lib.vep.hl.vep', side_effect=lambda ht, **_: ht.annotate(vep=MOCK_38_VEP_DATA)),
+        vep_patch,
         patch(
             'v03_pipeline.lib.tasks.write_new_variants_table.load_gencode_ensembl_to_refseq_id',
             return_value=hl.empty_dict(hl.tstr, hl.tstr),
@@ -137,7 +178,8 @@ def run(vcf: str, projects: dict[str, str], sample_type: str, out: str, run_id: 
         'projects': projects,
         'sample_type': sample_type,
         'run_id': run_id,
-        'mocked': ['vep', 'reference_datasets', 'caids', 'gencode_refseq'],
+        'mocked': [*([] if vep_fixture else ['vep']), 'reference_datasets', 'caids', 'gencode_refseq'],
+        **({'vep_fixture': os.path.relpath(os.path.abspath(vep_fixture))} if vep_fixture else {}),
         'hail_version': hl.version(),
     }
     with open(os.path.join(out, 'golden.json'), 'w') as fh:
@@ -161,9 +203,19 @@ def main(argv=None) -> int:
     p.add_argument('--out', required=True, help='where to put the run directory')
     p.add_argument('--run-id', default='golden')
     p.add_argument('--keep-root', action='store_true', help='keep the throwaway data root')
+    p.add_argument(
+        '--vep-fixture',
+        help='VEP JSON lines to answer VEP from (parity/fake_vep.py) instead of the mock VEP record',
+    )
+    p.add_argument(
+        '--validations-to-skip',
+        nargs='+',
+        help="override the default (every skippable validation named); e.g. 'all', as MCRI's "
+        'Hail runs pass it, which also turns off duplicate removal',
+    )
     a = p.parse_args(argv)
     projects = dict(x.split('=', 1) for x in a.project)
-    info = run(a.vcf, projects, a.sample_type, a.out, a.run_id, a.keep_root)
+    info = run(a.vcf, projects, a.sample_type, a.out, a.run_id, a.keep_root, a.vep_fixture, a.validations_to_skip)
     print(json.dumps(info, indent=1))
     return 0
 

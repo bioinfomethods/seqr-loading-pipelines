@@ -110,6 +110,46 @@ def cmd_split_vcf(a) -> int:
     return 0
 
 
+def cmd_vep_run(a) -> int:
+    import dataclasses
+
+    import pyarrow.parquet as pq
+
+    from seqr_ingest.vep_runner import VepConfig, VepRunError, run_vep
+
+    cfg = VepConfig.load(a.config)
+    cols = ['variantId', 'chrom', 'pos', 'ref', 'alt']
+    sites = (r for b in pq.ParquetFile(a.sites).iter_batches(columns=cols) for r in b.to_pylist())
+    try:
+        summary = run_vep(cfg, sites, a.out, chunk_size=a.chunk_size)
+    except VepRunError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    _write_json(dataclasses.asdict(summary), a.out + '.summary.json')
+    missing = [k for k, n in summary.plugin_key_counts.items() if n == 0]
+    if summary.variants >= 1000 and missing:
+        print(f'warning: no record has output from plugin(s) {missing}: are they loaded?', file=sys.stderr)
+    print(f'{summary.variants} variants, {summary.with_record} with a VEP record, {summary.chunks} VEP runs')
+    return 0
+
+
+def cmd_vep_transform(a) -> int:
+    from seqr_ingest.vep_runner import VepConfig
+    from seqr_ingest.vep_transform import VepTransformError, transform_file
+
+    refseq = {}
+    if a.refseq_map:
+        with open(a.refseq_map) as fh:
+            refseq = dict(line.rstrip('\n').split('\t')[:2] for line in fh if line.strip())
+    try:
+        n = transform_file(a.vep, VepConfig.load(a.config).schema, a.out, refseq)
+    except VepTransformError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    print(f'{n} variants')
+    return 0
+
+
 def cmd_runs_index(a) -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -257,6 +297,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--sample-type', required=True, choices=['WES', 'WGS'])
     s.add_argument('--out', required=True, help='directory for sites.parquet, entries.parquet, split_summary.json')
     s.set_defaults(func=cmd_split_vcf)
+
+    s = sub.add_parser('vep-run', help='run VEP on sites as hl.vep does; keep the raw JSON')
+    s.add_argument('--config', required=True, help="the pipeline's vep-GRCh38.json (command, env, schema)")
+    s.add_argument('--sites', required=True, help='sites.parquet from split-vcf (or any variantId/chrom/pos/ref/alt)')
+    s.add_argument('--out', required=True, help='vep.jsonl.gz to write')
+    s.add_argument('--chunk-size', type=int, default=20_000, help='variants per VEP process')
+    s.set_defaults(func=cmd_vep_run)
+
+    s = sub.add_parser('vep-transform', help="raw VEP JSON -> seqr's VEP columns (parquet)")
+    s.add_argument('--config', required=True, help='the same vep-GRCh38.json (for the JSON schema)')
+    s.add_argument('--vep', required=True, help='vep.jsonl.gz from vep-run')
+    s.add_argument('--out', required=True)
+    s.add_argument('--refseq-map', help='TSV of Ensembl transcript ID -> RefSeq ID (default: none)')
+    s.set_defaults(func=cmd_vep_transform)
 
     s = sub.add_parser('runs-index', help='index run directories and map the baseline to them')
     s.add_argument('runs_root')

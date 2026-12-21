@@ -12,7 +12,7 @@ PYTHON=${PYTHON:-python3}
 CASES=seqr_ingest/parity/cases.tsv
 OUT=seqr_ingest/tests/golden
 
-grep -v '^#' "$CASES" | while IFS=$'\t' read -r name vcf sample_type projects; do
+grep -v '^#' "$CASES" | while IFS=$'\t' read -r name vcf sample_type projects vep_fixture; do
     [ -n "$name" ] || continue
     if [ $# -gt 0 ] && ! printf '%s\n' "$@" | grep -qx "$name"; then
         continue
@@ -20,6 +20,7 @@ grep -v '^#' "$CASES" | while IFS=$'\t' read -r name vcf sample_type projects; d
     args=()
     IFS=',' read -ra plist <<<"$projects"
     for p in "${plist[@]}"; do args+=(--project "$p"); done
+    if [ -n "${vep_fixture:-}" ]; then args+=(--vep-fixture "$vep_fixture"); fi
     echo "== $name" >&2
     PYTHONPATH=. "$PYTHON" seqr_ingest/parity/hail_golden.py \
         --vcf "$vcf" --sample-type "$sample_type" --out "$OUT/$name" "${args[@]}" >/dev/null

@@ -1,0 +1,19 @@
+##fileformat=VCFv4.2
+##FILTER=<ID=LowQual,Description="Low quality">
+##FILTER=<ID=VQSRTrancheSNP99.00to99.90,Description="VQSR tranche">
+##FILTER=<ID=DRAGENHardQUAL,Description="DRAGEN hard filter">
+##FILTER=<ID=RefCall,Description="Clair3 reference call">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">
+##contig=<ID=chr1,length=248956422>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	VS_1
+chr1	4001000	.	A	G	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4002000	.	C	T	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4003000	.	G	GA	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4004000	.	T	C	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4005000	.	A	T	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4006000	.	C	G	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4007000	.	G	A	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4008000	.	T	A	50	PASS	.	GT:AD:GQ	0/1:5,5:40
+chr1	4009000	.	C	A	50	PASS	.	GT:AD:GQ	0/1:5,5:40

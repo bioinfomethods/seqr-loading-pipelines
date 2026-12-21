@@ -1,0 +1,15 @@
+{
+ "vcf": "seqr_ingest/parity/synthetic/vep_synth.vcf",
+ "projects": {
+  "R0905_parity_vep": "seqr_ingest/parity/synthetic/vep_synth.ped.tsv"
+ },
+ "sample_type": "WES",
+ "run_id": "golden",
+ "mocked": [
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "vep_fixture": "seqr_ingest/parity/synthetic/vep_synth.vep.jsonl",
+ "hail_version": "0.2.136-c32f88309ab0"
+}
