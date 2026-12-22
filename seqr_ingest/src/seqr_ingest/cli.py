@@ -88,6 +88,15 @@ def cmd_diff_runs(a) -> int:
     return 0 if rep['identical'] else 1
 
 
+def cmd_diff_fields(a) -> int:
+    from seqr_ingest.run_diff import field_differences, field_text
+
+    for column in a.column:
+        rep = field_differences(a.a, a.b, column, max_examples=a.examples, limit=a.limit)
+        print(field_text(rep))
+    return 0
+
+
 def cmd_split_vcf(a) -> int:
     import dataclasses
 
@@ -507,6 +516,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="leave a column out (repeatable); 'golden-mocks' leaves out the columns a "
                         'hail_golden.py run takes from its mocks')
     s.set_defaults(func=cmd_diff_runs)
+
+    s = sub.add_parser('diff-fields', help='break the differences in a column of two runs down by field')
+    s.add_argument('a')
+    s.add_argument('b')
+    s.add_argument('--column', action='append', required=True, metavar='TABLE.COLUMN',
+                   help='e.g. new_transcripts.transcripts (repeatable)')
+    s.add_argument('--examples', type=int, default=3, help='examples per field')
+    s.add_argument('--limit', type=int, help='look at only this many differing rows')
+    s.set_defaults(func=cmd_diff_fields)
 
     s = sub.add_parser('split-vcf', help='VCF -> sites and family entries, as the Hail pipeline splits them')
     s.add_argument('--vcf', required=True)

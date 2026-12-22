@@ -216,3 +216,84 @@ def diff_text(report: dict) -> str:
             else:
                 lines.append(f"    {c}: {d['rows']} rows differ, e.g. {d['examples'][0]['key']}")
     return '\n'.join(lines)
+
+
+# Fields that identify a list element (a transcript), used to line up the elements of two lists.
+ELEMENT_IDS = ('transcriptId', 'featureId', 'id')
+
+
+def field_differences(path_a: str, path_b: str, column: str, max_examples: int = 3, limit: int | None = None) -> dict:
+    """Break the differences in one column ('table.column') down to its fields: for every field
+    path (nested structs and list elements, lined up by transcriptId where they have one), the
+    number of rows where it differs, and examples. limit: look at only this many differing rows."""
+    table, col = column.split('.', 1)
+    con = duckdb.connect()
+    _normalised_views(con, RunDir.open(path_a), 'a')
+    _normalised_views(con, RunDir.open(path_b), 'b')
+    keys = JOIN_KEYS[table]
+    on = ' AND '.join(f'a."{k}" IS NOT DISTINCT FROM b."{k}"' for k in keys)
+    na, nb = _norm(table, col, False, 'a'), _norm(table, col, False, 'b')
+    q = (
+        f'SELECT {", ".join("a." + chr(34) + k + chr(34) for k in keys)}, '
+        f'CAST(to_json({na}) AS VARCHAR), CAST(to_json({nb}) AS VARCHAR) '
+        f'FROM a_{table} a JOIN b_{table} b ON {on} WHERE {na} IS DISTINCT FROM {nb}'
+        + (f' LIMIT {int(limit)}' if limit else '')
+    )
+    fields: dict[str, dict] = {}
+    rows = 0
+    for r in con.execute(q).fetchall():
+        rows += 1
+        key = r[0] if len(keys) == 1 else list(r[: len(keys)])
+        fa, fb = (_flatten(None if v is None else json.loads(v), col) for v in r[-2:])
+        seen = set()
+        for p in sorted(set(fa) | set(fb)):
+            va, vb = fa.get(p, _ABSENT), fb.get(p, _ABSENT)
+            if va == vb:
+                continue
+            field = _ELEMENT.sub('[]', p)
+            f = fields.setdefault(field, {'rows': 0, 'values': 0, 'examples': []})
+            f['values'] += 1
+            if field not in seen:
+                seen.add(field)
+                f['rows'] += 1
+            if len(f['examples']) < max_examples:
+                f['examples'].append({'key': key, 'path': p, 'a': _show(va), 'b': _show(vb)})
+    return {'a': path_a, 'b': path_b, 'column': column, 'rows_examined': rows,
+            'fields': dict(sorted(fields.items(), key=lambda kv: -kv[1]['rows']))}
+
+
+_ABSENT = object()
+_ELEMENT = __import__('re').compile(r'\[[^\]]*\]')
+
+
+def _show(v):
+    return '(absent)' if v is _ABSENT else v
+
+
+def _flatten(v, path: str) -> dict:
+    """{path: leaf value}; list elements are [id] when they carry one of ELEMENT_IDS, else [i]."""
+    out: dict = {}
+    if isinstance(v, dict):
+        if not v:
+            out[path] = v
+        for k, x in v.items():
+            out.update(_flatten(x, f'{path}.{k}'))
+    elif isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+        idf = next((f for f in ELEMENT_IDS if all(f in x for x in v) and len({x[f] for x in v}) == len(v)), None)
+        out[f'{path}.length'] = len(v)
+        for i, x in enumerate(v):
+            out.update(_flatten(x, f'{path}[{x[idf] if idf else i}]'))
+    else:
+        out[path] = v
+    return out
+
+
+def field_text(report: dict) -> str:
+    lines = [f"{report['column']}: {report['rows_examined']} differing rows examined"]
+    if not report['fields']:
+        lines.append('  no differences')
+    for field, f in report['fields'].items():
+        lines.append(f"  {field}: {f['rows']} rows ({f['values']} values)")
+        for e in f['examples']:
+            lines.append(f"      {e['key']} {e['path']}: a={json.dumps(e['a'])} b={json.dumps(e['b'])}")
+    return '\n'.join(lines)

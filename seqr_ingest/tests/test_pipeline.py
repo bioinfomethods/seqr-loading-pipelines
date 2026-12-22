@@ -215,3 +215,49 @@ def test_a_failing_contig_fails_a_parallel_run(tmp_path):
             log=lambda _m: None,
         )
     assert not os.path.exists(os.path.join(settings.runs_root, 'run1'))
+
+
+def test_parallel_contigs_are_logged_as_they_finish(tmp_path):
+    """chr1's VEP is slow: the other contigs are logged before it, not all at the end."""
+    import time
+
+    case = CASES['wes_gatk']
+    settings = _settings(tmp_path, 'wes_gatk')
+    settings.contig_workers = 4
+    good = _vep_for(case)
+
+    def slow_chr1(sites, out):
+        if sites[0]['chrom'] == '1':
+            time.sleep(3)
+        return good(sites, out)
+
+    logged = []
+    projects = {g: os.path.join(REPO, p) for g, p in case['projects'].items()}
+    pipeline.annotate_vcf(
+        os.path.join(REPO, case['vcf']),
+        projects,
+        case['sample_type'],
+        'run1',
+        settings,
+        run_vep=slow_chr1,
+        log=lambda m: logged.append((time.monotonic(), m.split(':')[0])),
+    )
+    at = {name: t for t, name in logged}
+    assert all(at['chr1'] - at[c] > 2 for c in ('chrX', 'chrY', 'chrM')), logged
+
+
+def test_diff_fields_breaks_a_column_down_by_field(tmp_path):
+    """The golden vep_synth run against one without VEP records: transcript fields differ,
+    lined up by transcriptId."""
+    case = dict(CASES['vep_synth'], vep_fixture=None)
+    run = _annotate(case, _settings(tmp_path, 'vep_synth'), 'novep')['run_dir']
+    rep = run_diff.field_differences(
+        os.path.join(golden.GOLDEN_ROOT, 'vep_synth'), run, 'new_transcripts.transcripts', max_examples=1
+    )
+    assert rep['rows_examined'] == 8
+    biotype = rep['fields']['transcripts[].biotype']
+    assert biotype['rows'] == 6
+    assert biotype['examples'][0]['path'].startswith('transcripts[ENST')
+    assert biotype['examples'][0]['b'] == '(absent)'
+    same = run_diff.field_differences(run, run, 'new_variants.rsid')
+    assert (same['rows_examined'], same['fields']) == (0, {})

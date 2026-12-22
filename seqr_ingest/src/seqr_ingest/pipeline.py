@@ -190,18 +190,15 @@ _JOB: _ContigJob | None = None
 def _run_parallel(contigs: list[str], workers: int, mp, log) -> dict[str, dict]:
     """Run _contig for each contig in up to `workers` forked processes; on the first failure,
     stop the others (their VEP processes die with them) and raise it."""
-    from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
+    from concurrent.futures import ProcessPoolExecutor, as_completed
 
     done: dict[str, dict] = {}
     pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp)
     futures = {pool.submit(_contig, c): c for c in contigs}
     try:
-        pending = set(futures)
-        while pending:
-            finished, pending = wait(pending, return_when=FIRST_EXCEPTION)
-            for f in finished:
-                done[futures[f]] = f.result()  # raises the contig's error
-                log(f'{futures[f]}: {json.dumps(done[futures[f]])}')
+        for f in as_completed(futures):  # each contig is logged as it finishes
+            done[futures[f]] = f.result()  # raises the contig's error
+            log(f'{futures[f]}: {json.dumps(done[futures[f]])}')
     except BaseException:
         for p in list((pool._processes or {}).values()):
             p.terminate()
