@@ -1,0 +1,26 @@
+{
+ "dataset": "splice_ai",
+ "kind": "variant",
+ "version": "1.1",
+ "table_version_global": "1.1",
+ "enums": {
+  "splice_consequence": [
+   "Acceptor gain",
+   "Acceptor loss",
+   "Donor gain",
+   "Donor loss",
+   "No consequence"
+  ]
+ },
+ "source": "GRCh38/splice_ai/1.1.ht",
+ "hail_row_type_after_select_filter_decode": "struct{delta_score: float32, splice_consequence: str}",
+ "select_filter_applied": [],
+ "access_private_reference_datasets": true,
+ "counts": {
+  "rows_not_biallelic": 0,
+  "rows_written": 3
+ },
+ "hail_version": "0.2.136-c32f88309ab0",
+ "exported_at": null,
+ "host": null
+}

@@ -1,0 +1,17 @@
+{
+ "dataset": "gnomad_non_coding_constraint",
+ "kind": "interval",
+ "version": "1.0",
+ "table_version_global": "1.0",
+ "enums": {},
+ "source": "GRCh38/gnomad_non_coding_constraint/1.0.ht",
+ "hail_row_type_after_select_filter_decode": "struct{z_score: float32}",
+ "select_filter_applied": [],
+ "access_private_reference_datasets": true,
+ "counts": {
+  "rows_written": 1
+ },
+ "hail_version": "0.2.136-c32f88309ab0",
+ "exported_at": null,
+ "host": null
+}

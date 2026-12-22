@@ -1,0 +1,28 @@
+{
+ "dataset": "dbnsfp",
+ "kind": "variant",
+ "version": "1.0",
+ "table_version_global": "1.0",
+ "enums": {
+  "MutationTaster_pred": [
+   "D",
+   "A",
+   "N",
+   "P"
+  ]
+ },
+ "source": "GRCh38/dbnsfp/1.0.ht",
+ "hail_row_type_after_select_filter_decode": "struct{SIFT_score: float32, REVEL_score: float32, Polyphen2_HVAR_score: float32, VEST4_score: float32, MutPred_score: float32, fathmm_MKL_coding_score: float32, CADD_phred: float32, MPC_score: float32, PrimateAI_score: float32, MutationTaster_pred: str}",
+ "select_filter_applied": [
+  "select",
+  "filter"
+ ],
+ "access_private_reference_datasets": true,
+ "counts": {
+  "rows_not_biallelic": 0,
+  "rows_written": 1
+ },
+ "hail_version": "0.2.136-c32f88309ab0",
+ "exported_at": null,
+ "host": null
+}

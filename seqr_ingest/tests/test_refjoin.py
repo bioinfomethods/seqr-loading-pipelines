@@ -10,7 +10,7 @@ import shutil
 
 import pytest
 
-from seqr_ingest import golden, refjoin, vcf_split
+from seqr_ingest import golden, refjoin, refstore, vcf_split
 
 pa = pytest.importorskip('pyarrow')
 pq = pytest.importorskip('pyarrow.parquet')
@@ -47,15 +47,28 @@ def _split(case: dict, tmp_path) -> str:
     return str(out / 'sites.parquet')
 
 
+@pytest.fixture(scope='session')
+def compacted(tmp_path_factory):
+    """The fixtures compacted (refstore.compact) with one row per row group, so lookups cross
+    row-group boundaries everywhere."""
+    out = tmp_path_factory.mktemp('compacted')
+    for name in ('test_tables', 'synthetic'):
+        refstore.compact(os.path.join(DATA, name), str(out / name), row_group_rows=1)
+    return str(out)
+
+
+@pytest.mark.parametrize('layout', ['export', 'compacted'])
 @pytest.mark.parametrize('case', [c['name'] for c in golden.cases()])
-def test_matches_golden(case, tmp_path):
+def test_matches_golden(case, layout, tmp_path, request):
     """vcf_split -> refjoin gives the golden run's hgmd, screenRegionType, predictions,
-    populations and is_gnomad_gt_5_percent, apart from the known Hail order artifacts."""
+    populations and is_gnomad_gt_5_percent, apart from the known Hail order artifacts, from the
+    export as written and compacted."""
     c = next(x for x in golden.cases() if x['name'] == case)
     sites = _split(c, tmp_path)
     out = tmp_path / 'refjoin.parquet'
+    root = DATA if layout == 'export' else request.getfixturevalue('compacted')
     # The golden runs join HGMD (ACCESS_PRIVATE_REFERENCE_DATASETS is on in hail_golden.py).
-    stats = refjoin.refjoin_file(sites, os.path.join(DATA, FIXTURE.get(case, 'test_tables')), str(out), True)
+    stats = refjoin.refjoin_file(sites, os.path.join(root, FIXTURE.get(case, 'test_tables')), str(out), True)
     got = {r['variantId']: r for r in pq.read_table(out).to_pylist()}
     gold = golden.golden_refjoin(case)
     assert set(got) == set(gold)

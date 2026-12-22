@@ -1,0 +1,16 @@
+{
+ "vcf": "seqr_ingest/parity/synthetic/refjoin_synth.vcf",
+ "projects": {
+  "R0906_parity_refjoin": "seqr_ingest/parity/synthetic/refjoin_synth.ped.tsv"
+ },
+ "sample_type": "WGS",
+ "run_id": "golden",
+ "mocked": [
+  "vep",
+  "reference_datasets",
+  "caids",
+  "gencode_refseq"
+ ],
+ "reference_tables": "seqr_ingest/parity/synthetic_reference.py",
+ "hail_version": "0.2.136-c32f88309ab0"
+}

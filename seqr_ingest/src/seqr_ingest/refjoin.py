@@ -2,8 +2,10 @@
 new_variants, and the variant's is_gnomad_gt_5_percent for new_entries, without Hail.
 
 It reads the parquet export of the pipeline's reference tables (hpc/export_reference_data.py:
-<root>/<dataset>/<version>/, select/filter applied and enums decoded) and joins it to
-vcf_split's sites with DuckDB, giving what the Hail pipeline gives for the same tables:
+<root>/<dataset>/<version>/, select/filter applied and enums decoded), or its compacted copy
+(`refjoin-compact`: the same layout in ~1 MiB row groups), and joins it to vcf_split's sites with
+DuckDB. Variant tables are read by row group, only those holding a site's position
+(refstore.matching_rows); the joins give what the Hail pipeline gives for the same tables:
 
 - Variant tables are joined on chrom, pos, ref and alt. A dataset with no row for the variant
   leaves its fields missing; a population (`populations.exac` and the rest) is then missing as a
@@ -31,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 
+from seqr_ingest import refstore
 from seqr_ingest.schemas import LEGACY
 
 VARIANT_DATASETS = ('dbnsfp', 'eigen', 'exac', 'gnomad_exomes', 'gnomad_genomes', 'splice_ai', 'topmed')
@@ -135,10 +138,9 @@ def _locate(root: str, name: str, version: str | None = None) -> tuple[str, dict
     return path, manifest
 
 
-def _parquet(path: str, kind: str) -> str:
+def _intervals(path: str) -> str:
     # Only the parquet files: the export directory also holds manifest.json.
-    glob = os.path.join(path, '*', '*.parquet') if kind == 'variant' else os.path.join(path, '*.parquet')
-    return f"read_parquet('{_sql_str(glob)}', hive_partitioning = {str(kind == 'variant').lower()})"
+    return f"read_parquet('{_sql_str(os.path.join(path, '*.parquet'))}')"
 
 
 def _sql_str(s: str) -> str:
@@ -185,9 +187,14 @@ def annotate(
     memory_limit: str | None = None,
     temp_dir: str | None = None,
     examples: int = 10,
+    io_threads: int = refstore.IO_THREADS,
 ):
     """sites (a pyarrow table with variantId, chrom ('1', 'X', 'M'), pos, ref, alt) -> (a table
-    of columns_schema() in the sites' order, stats). export is find_export()'s result."""
+    of columns_schema() in the sites' order, stats). export is find_export()'s result.
+
+    Variant datasets are read by row group (refstore.matching_rows: only row groups holding a
+    site's position, io_threads reads at a time); interval datasets are read whole."""
+    import numpy as np
     import pyarrow as pa
 
     schema = columns_schema()
@@ -195,26 +202,32 @@ def annotate(
     sites = sites.select(['variantId', 'chrom', 'pos', 'ref', 'alt'])
     con.register('sites_in', sites.append_column('rid', pa.array(range(sites.num_rows), pa.int64())))
     con.execute("CREATE TEMP TABLE s AS SELECT rid, variantId, 'chr' || chrom AS contig, pos, ref, alt FROM sites_in")
-    contigs = [r[0] for r in con.execute('SELECT DISTINCT contig FROM s').fetchall()]
-    contig_list = ', '.join(f"'{_sql_str(c)}'" for c in contigs) or "''"
     stats: dict = {
         'variants': sites.num_rows,
         'versions': {name: m['version'] for name, (_p, m) in export.items()},
         'matched': {},
         'order_dependent': {},
         'order_dependent_examples': {},
+        'reads': {},
+    }
+    positions = {
+        c: np.unique(np.asarray(p, np.int64))
+        for c, p in con.sql('SELECT contig, list(pos) FROM s GROUP BY contig').fetchall()
     }
 
     joined = [d for d in (*VARIANT_DATASETS, *(PRIVATE_DATASETS if include_hgmd else ())) if d in export]
     for name in joined:
         path, _m = export[name]
+        stats['reads'][name] = {}
+        con.register(f'rows_{name}', refstore.matching_rows(path, positions, io_threads, stats['reads'][name]))
         con.execute(
             f"""CREATE TEMP TABLE j_{name} AS
             SELECT s.rid, d.* EXCLUDE (chrom, pos, ref, alt)
-            FROM s JOIN (SELECT * FROM {_parquet(path, 'variant')} WHERE chrom IN ({contig_list})) d
+            FROM s JOIN rows_{name} d
               ON d.chrom = s.contig AND d.pos = s.pos AND d.ref = s.ref AND d.alt = s.alt"""
         )
-        n, distinct = con.execute(f'SELECT count(*), count(DISTINCT rid) FROM j_{name}').fetchone()
+        con.unregister(f'rows_{name}')
+        n, distinct = con.execute(f'SELECT count(*), count(DISTINCT rid) FROM j_{name}').fetchall()[0]
         if n != distinct:
             dup = con.execute(
                 f'SELECT s.variantId FROM j_{name} JOIN s USING (rid) GROUP BY ALL HAVING count(*) > 1 LIMIT 5'
@@ -280,7 +293,7 @@ def _interval_join(
 ) -> None:
     """i_<name>(rid, out_col, order_dependent): value of the first matching interval (export
     order) where defined, and whether the matches hold more than one such value."""
-    src = _parquet(path, 'interval')
+    src = _intervals(path)
     bad = con.execute(
         f"""SELECT count(*) FILTER (WHERE start_contig IS DISTINCT FROM end_contig),
                    count(*) FILTER (WHERE end_pos < start_pos)
@@ -331,13 +344,14 @@ def refjoin_file(
     threads: int | None = None,
     memory_limit: str | None = None,
     temp_dir: str | None = None,
+    io_threads: int = refstore.IO_THREADS,
 ) -> dict:
     """vcf_split's sites.parquet -> a parquet of columns_schema(). Returns the stats."""
     import pyarrow.parquet as pq
 
     export = find_export(export_root, include_hgmd)
     sites = pq.read_table(sites_path, columns=['variantId', 'chrom', 'pos', 'ref', 'alt'])
-    tbl, stats = annotate(sites, export, include_hgmd, threads, memory_limit, temp_dir)
+    tbl, stats = annotate(sites, export, include_hgmd, threads, memory_limit, temp_dir, io_threads=io_threads)
     pq.write_table(tbl, out_path)
     return stats
 
@@ -351,7 +365,7 @@ def check_intervals(export_root: str) -> dict:
     con = _connect(None, None, None)
     for name in INTERVAL_DATASETS:
         path, manifest = _locate(export_root, name)
-        src = _parquet(path, 'interval')
+        src = _intervals(path)
         # positions an interval contains, as a closed range [lo, hi]
         row = con.execute(
             f"""WITH r AS (

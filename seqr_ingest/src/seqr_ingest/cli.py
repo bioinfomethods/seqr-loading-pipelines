@@ -167,7 +167,14 @@ def cmd_refjoin(a) -> int:
 
     try:
         stats = refjoin_file(
-            a.sites, a.ref, a.out, a.hgmd, threads=a.threads, memory_limit=a.memory_limit, temp_dir=a.temp_dir
+            a.sites,
+            a.ref,
+            a.out,
+            a.hgmd,
+            threads=a.threads,
+            memory_limit=a.memory_limit,
+            temp_dir=a.temp_dir,
+            io_threads=a.io_threads,
         )
     except RefJoinError as e:
         print(f'error: {e}', file=sys.stderr)
@@ -194,6 +201,32 @@ def cmd_refjoin_check(a) -> int:
             },
             'intervals': check_intervals(a.ref),
         }
+    except RefJoinError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    _print_json(report)
+    return 0
+
+
+def cmd_refjoin_compact(a) -> int:
+    from seqr_ingest.refjoin import RefJoinError
+    from seqr_ingest.refstore import compact
+
+    def log(msg):
+        print(msg, file=sys.stderr, flush=True)
+
+    try:
+        report = compact(
+            a.ref,
+            a.out,
+            a.dataset,
+            row_group_bytes=a.row_group_bytes,
+            row_group_rows=a.row_group_rows,
+            threads=a.threads,
+            memory_limit=a.memory_limit,
+            temp_dir=a.temp_dir,
+            log=log,
+        )
     except RefJoinError as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
@@ -380,8 +413,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--threads', type=int, help='DuckDB threads (default: all cores)')
     s.add_argument('--memory-limit', help="DuckDB memory limit, e.g. '16GB' (default: 80%% of RAM)")
     s.add_argument('--temp-dir', help='DuckDB spill directory (node-local disk)')
-    s.add_argument('--json', help='write the stats (matches per dataset, versions) here')
+    s.add_argument(
+        '--io-threads', type=int, default=32, help='row-group reads in flight (default 32; GPFS scales to ~32)'
+    )
+    s.add_argument('--json', help='write the stats (matches per dataset, versions, reads) here')
     s.set_defaults(func=cmd_refjoin)
+
+    s = sub.add_parser(
+        'refjoin-compact',
+        help='rewrite a reference export into small (~1 MiB) sorted row groups, for row-group lookups',
+    )
+    s.add_argument('--ref', required=True, help='the reference export root (export_reference_data.py --out)')
+    s.add_argument('--out', required=True, help='the compacted root (same layout; refjoin --ref takes either)')
+    s.add_argument('--dataset', nargs='+', help='only these datasets (default: every one the export has)')
+    s.add_argument(
+        '--row-group-bytes', type=int, default=1 << 20, help='target compressed row-group size (default 1 MiB)'
+    )
+    s.add_argument('--row-group-rows', type=int, help='fixed rows per row group instead (tests)')
+    s.add_argument('--threads', type=int, help='DuckDB threads for the sort (default: all cores)')
+    s.add_argument('--memory-limit', help="DuckDB memory limit, e.g. '48GB' (default: 80%% of RAM)")
+    s.add_argument('--temp-dir', help='DuckDB spill directory for the sort (node-local disk)')
+    s.set_defaults(func=cmd_refjoin_compact)
 
     s = sub.add_parser(
         'refjoin-check', help='check a reference export: one finished version per dataset, interval overlaps'

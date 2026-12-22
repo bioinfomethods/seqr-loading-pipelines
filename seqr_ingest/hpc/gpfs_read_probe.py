@@ -12,6 +12,8 @@ storage design depends on two things this measures on the real filesystem:
   4. block fill  - a cold 4K read at the start of a block, then 4K reads further into the same
                    block and in the next one. If those are much faster than the cold read, GPFS
                    fetched the whole block (or prefetched) on the first read.
+  5. concurrency - wall-clock throughput of random 1M reads from 1, 4, 16 and 64 threads
+                   (--only-concurrency runs just this one)
 
 Run on a compute node (not a login node), with any python that has pyarrow, e.g.:
 
@@ -30,6 +32,7 @@ import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -181,6 +184,27 @@ def block_fill(reader, n, block):
     return {'block': human(block), **{k: summary(v) for k, v in times.items()}}
 
 
+def concurrency(reader, size, levels, per_thread):
+    """Wall-clock throughput of random reads issued from several threads at once."""
+    out = {'read_size': human(size)}
+    for threads in levels:
+        targets = [reader.pick(size, 4096) for _ in range(threads * per_thread)]
+        for f, _ in targets:
+            reader.fd(f)
+        t = time.perf_counter()
+        with ThreadPoolExecutor(threads) as pool:
+            lat = list(pool.map(lambda ft: reader.read(ft[0], ft[1], size), targets))
+        wall = time.perf_counter() - t
+        out[f'{threads}_threads'] = {
+            'reads': len(targets),
+            'reads_per_s': round(len(targets) / wall, 1),
+            'MB_per_s': round(len(targets) * size / wall / 1e6, 1),
+            'median_latency_ms': ms(statistics.median(lat)),
+        }
+        print(f'concurrency {threads}: {out[f"{threads}_threads"]}', file=sys.stderr, flush=True)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('export_root', type=Path, help='the reference export (.../reference-export/GRCh38)')
@@ -188,6 +212,9 @@ def main(argv=None):
     ap.add_argument('--reads', type=int, default=60, help='random reads per size (default 60)')
     ap.add_argument('--block', type=int, default=None, help='block size for the block-fill test (default: st_blksize)')
     ap.add_argument('--skip-layout', action='store_true')
+    ap.add_argument('--only-concurrency', action='store_true', help='skip layout, read-size and block-fill tests')
+    ap.add_argument('--threads', type=int, nargs='+', default=[1, 4, 16, 64], help='concurrency levels')
+    ap.add_argument('--concurrent-size', type=int, default=1 << 20, help='read size for the concurrency test')
     args = ap.parse_args(argv)
 
     files = {d: dataset_files(args.export_root, d) for d in args.datasets}
@@ -197,12 +224,19 @@ def main(argv=None):
     report = {'host': os.uname().nodename, 'filesystem': filesystem(args.export_root, every[0])}
     print(json.dumps(report, indent=2), flush=True)
 
-    if not args.skip_layout:
+    if not (args.skip_layout or args.only_concurrency):
         report['layout'] = [layout(d, fs) for d, fs in files.items() if fs]
         print(json.dumps({'layout': report['layout']}, indent=2), flush=True)
 
     reader = Reader(every)
     print(f'reading: {len(every)} files, {human(reader.total)}', file=sys.stderr, flush=True)
+    if not args.only_concurrency:
+        tests(args, report, reader)
+    report['concurrency'] = concurrency(reader, args.concurrent_size, args.threads, 8)
+    print(json.dumps({'concurrency': report['concurrency']}, indent=2), flush=True)
+
+
+def tests(args, report, reader):
     report['read_sizes'] = read_sizes(reader, args.reads)
     print(json.dumps({'read_sizes': report['read_sizes']}, indent=2), flush=True)
     block = args.block or report['filesystem'].get('file_st_blksize') or (1 << 20)
