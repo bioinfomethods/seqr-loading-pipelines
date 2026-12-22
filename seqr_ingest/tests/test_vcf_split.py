@@ -171,3 +171,78 @@ def test_duplicate_vcf_id_in_pedigree_is_rejected(tmp_path):
     )
     with pytest.raises(vcf_split.VcfSplitError, match='more than one individual'):
         vcf_split.read_pedigree('P1', str(p))
+
+
+def _indexed(vcf: str, tmp_path, csi: bool = False) -> str:
+    """A bgzipped, indexed copy of vcf (needs htslib's bgzip and tabix)."""
+    import subprocess
+
+    if not (shutil.which('bgzip') and shutil.which('tabix')):
+        pytest.skip('bgzip/tabix not installed')
+    out = str(tmp_path / (os.path.basename(vcf) + '.gz'))
+    with open(vcf, 'rb') as src, open(out, 'wb') as dst:
+        subprocess.run(['bgzip', '-c'], stdin=src, stdout=dst, check=True)
+    subprocess.run(['tabix', *(['-C'] if csi else []), '-p', 'vcf', out], check=True)
+    return out
+
+
+# wes_gatk mixes '1' and 'chr1' rows in one block, which no index allows.
+@pytest.mark.parametrize('name', sorted(set(CASES) - {'wes_gatk'}))
+def test_parallel_split_gives_the_same_files(name, tmp_path):
+    import dataclasses
+
+    import pyarrow.parquet as pq
+
+    case = CASES[name]
+    vcf = _indexed(os.path.join(REPO, case['vcf']), tmp_path, csi=name == 'edge_ploidy')
+    serial = _split(case, tmp_path / 'serial', vcf=vcf)
+    parallel = _split(case, tmp_path / 'parallel', vcf=vcf, workers=4, batch_rows=3)
+    assert dataclasses.asdict(parallel) == dataclasses.asdict(serial)
+    for f in ('sites.parquet', 'entries.parquet'):
+        assert pq.read_table(tmp_path / 'parallel' / f).equals(pq.read_table(tmp_path / 'serial' / f)), f
+    assert sorted(os.listdir(tmp_path / 'parallel')) == ['entries.parquet', 'sites.parquet']
+    assert golden.split_differences(str(tmp_path / 'parallel'), name) == []
+
+
+def test_parallel_split_without_an_index_reads_in_one_pass(tmp_path):
+    case = CASES['wes_gatk']
+    _split(case, tmp_path, workers=4)
+    assert golden.split_differences(str(tmp_path), 'wes_gatk') == []
+
+
+def test_parallel_split_reads_1_and_chr1_as_one_contig(tmp_path):
+    """Separate '1' and 'chr1' blocks are both chr1: rejected as unsorted, as in one pass."""
+    case = CASES['wes_gatk']
+    src = os.path.join(REPO, case['vcf'])
+    with open(src) as fh:
+        lines = fh.read().splitlines()
+    header = [x for x in lines if x.startswith('#')]
+    body = [x for x in lines if not x.startswith('#') and x.split('\t')[0] in ('1', 'chr1')]
+    body.sort(key=lambda x: (x.split('\t')[0] != '1', int(x.split('\t')[1])))
+    plain = tmp_path / 'two_blocks.vcf'
+    plain.write_text('\n'.join(header + body) + '\n')
+    vcf = _indexed(str(plain), tmp_path)
+    for workers in (1, 4):
+        with pytest.raises(vcf_split.VcfSplitError, match='not sorted'):
+            _split(case, tmp_path / str(workers), vcf=vcf, workers=workers)
+
+
+def test_parallel_split_counts_contigs_seqr_does_not_load(tmp_path):
+    """wes_gatk with its one '1' row renamed 'chr1' (so it can be indexed): an alt contig and MT,
+    read by one task and dropped, are counted as in one pass."""
+    import dataclasses
+
+    import pyarrow.parquet as pq
+
+    case = CASES['wes_gatk']
+    with open(os.path.join(REPO, case['vcf'])) as fh:
+        text = fh.read().replace('\n1\t1009000\t', '\nchr1\t1009000\t')
+    plain = tmp_path / 'wes_gatk_chr.vcf'
+    plain.write_text(text)
+    vcf = _indexed(str(plain), tmp_path)
+    serial = _split(case, tmp_path / 'serial', vcf=vcf)
+    parallel = _split(case, tmp_path / 'parallel', vcf=vcf, workers=3)
+    assert serial.dropped['contig'] == 2
+    assert dataclasses.asdict(parallel) == dataclasses.asdict(serial)
+    for f in ('sites.parquet', 'entries.parquet'):
+        assert pq.read_table(tmp_path / 'parallel' / f).equals(pq.read_table(tmp_path / 'serial' / f)), f

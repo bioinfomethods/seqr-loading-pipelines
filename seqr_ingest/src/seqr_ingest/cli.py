@@ -95,7 +95,7 @@ def cmd_split_vcf(a) -> int:
 
     try:
         projects = [read_pedigree(*p.split('=', 1)) for p in a.project]
-        summary = split_vcf(a.vcf, projects, a.sample_type, a.out)
+        summary = split_vcf(a.vcf, projects, a.sample_type, a.out, workers=a.workers)
     except VcfSplitError as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
@@ -513,6 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--project', action='append', required=True, metavar='GUID=PEDIGREE_TSV')
     s.add_argument('--sample-type', required=True, choices=['WES', 'WGS'])
     s.add_argument('--out', required=True, help='directory for sites.parquet, entries.parquet, split_summary.json')
+    s.add_argument('--workers', type=int, default=1, help='contigs read at once, through the VCF index (default 1)')
     s.set_defaults(func=cmd_split_vcf)
 
     s = sub.add_parser('vep-run', help='run VEP on sites as hl.vep does; keep the raw JSON')

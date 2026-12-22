@@ -105,7 +105,7 @@ def annotate_vcf(
     peds = [vcf_split.read_pedigree(g, p) for g, p in projects.items()]
     split_dir = os.path.join(work, 'split')
     t = time.time()
-    summary = dataclasses.asdict(vcf_split.split_vcf(vcf, peds, sample_type, split_dir))
+    summary = dataclasses.asdict(vcf_split.split_vcf(vcf, peds, sample_type, split_dir, workers=vep_workers))
     sites_path, entries_path = os.path.join(split_dir, 'sites.parquet'), os.path.join(split_dir, 'entries.parquet')
     report['split'] = {
         **{k: summary[k] for k in ('rows_read', 'sites', 'entries', 'dropped')},

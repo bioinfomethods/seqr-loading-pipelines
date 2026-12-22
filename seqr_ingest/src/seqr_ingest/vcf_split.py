@@ -229,9 +229,9 @@ def _check_header(vcf) -> list[str]:
     return sorted(set(declared) - {'GT', 'AD', 'GQ'})
 
 
-def _records(vcf, summary: SplitSummary) -> Iterator[tuple[int, _Site]]:
-    """(row POS, split site) in file order, with invalid sites dropped and a sortedness check."""
-    n = len(vcf.samples)
+def _records(vcf, n: int, summary: SplitSummary) -> Iterator[tuple[int, _Site]]:
+    """(row POS, split site) in file order, with invalid sites dropped and a sortedness check.
+    vcf: cyvcf2 records; n: the number of samples."""
     seen_contigs: set[str] = set()
     last = (None, 0)
     drop = summary.dropped
@@ -349,15 +349,39 @@ def split_vcf(
     sample_type: str,
     out_dir: str,
     batch_rows: int = 100_000,
+    workers: int = 1,
 ) -> SplitSummary:
-    """Write sites.parquet and entries.parquet for the VCF into out_dir; return what happened."""
+    """Write sites.parquet and entries.parquet for the VCF into out_dir; return what happened.
+
+    With workers > 1 and an index beside the VCF (.tbi or .csi), contigs are read in parallel
+    through the index (one process per contig; the contigs seqr does not load, all in one), and
+    the parts are joined in the index's contig order: the same files as reading it in one pass.
+    """
     from cyvcf2 import VCF  # imported here so the rest of seqr_ingest works without it
 
     vcf = VCF(vcf_path, gts012=False, lazy=True)
     summary = SplitSummary(ignored_format_fields=_check_header(vcf))
-    vcf_index = {name: i for i, name in enumerate(vcf.samples)}
+    plan, loaded_cols = _plan(vcf, projects, summary)
+    os.makedirs(out_dir, exist_ok=True)
+    sites_path, entries_path = os.path.join(out_dir, 'sites.parquet'), os.path.join(out_dir, 'entries.parquet')
+    job = (vcf_path, plan, loaded_cols, sample_type, batch_rows)
+    if workers > 1 and _has_index(vcf_path):
+        counts = _split_parallel(job, vcf.seqnames, workers, out_dir, sites_path, entries_path)
+    else:
+        counts = _write_split(vcf, job, sites_path, entries_path)
+    summary.rows_read, summary.sites, summary.entries = counts.rows_read, counts.sites, counts.entries
+    summary.dropped = counts.dropped
+    return summary
 
-    # Per project: VCF name -> seqr ID, loadable families, and their VCF column indices.
+
+def _has_index(vcf_path: str) -> bool:
+    return any(os.path.exists(vcf_path + ext) for ext in ('.tbi', '.csi'))
+
+
+def _plan(vcf, projects: list[Project], summary: SplitSummary) -> tuple[list, list[int]]:
+    """Per project (guid, {family: [(Individual_ID, VCF column)]}) for the loadable families,
+    and the VCF columns loaded; families with samples missing are recorded in summary."""
+    vcf_index = {name: i for i, name in enumerate(vcf.samples)}
     plan = []
     for p in projects:
         seqr_to_vcf = {}
@@ -377,11 +401,80 @@ def split_vcf(
         raise VcfSplitError(
             f'All families failed validation checks: samples missing from the VCF {summary.missing_samples}'
         )
-    loaded_cols = sorted({i for _, fams in plan for ms in fams.values() for _, i in ms})
+    return plan, sorted({i for _, fams in plan for ms in fams.values() for _, i in ms})
 
-    os.makedirs(out_dir, exist_ok=True)
-    sites_w = pq.ParquetWriter(os.path.join(out_dir, 'sites.parquet'), SITES_SCHEMA)
-    entries_w = pq.ParquetWriter(os.path.join(out_dir, 'entries.parquet'), ENTRIES_SCHEMA)
+
+def _split_parallel(job, seqnames: list[str], workers: int, out_dir: str, sites_path: str, entries_path: str):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    # One task per contig seqr loads, with every index name that is renamed to it ('1' and
+    # 'chr1'), in index order, so that the one-pass checks (sortedness, duplicates) still apply;
+    # one task for the rest (all dropped, but counted).
+    by_contig: dict[str, list[str]] = {}
+    rest = []
+    for n in seqnames:
+        c = CONTIG_RECODING.get(n, n)
+        (by_contig.setdefault(c, []) if c in GRCH38_CONTIG_LENGTHS else rest).append(n)
+    tasks = list(by_contig.values()) + ([rest] if rest else [])
+    parts = os.path.join(out_dir, 'parts')
+    os.makedirs(parts, exist_ok=True)
+    paths = [
+        (os.path.join(parts, f'{i}.sites.parquet'), os.path.join(parts, f'{i}.entries.parquet'))
+        for i in range(len(tasks))
+    ]
+    # Longest contigs first, so that the last to finish is short.
+    order = sorted(
+        range(len(tasks)), key=lambda i: -GRCH38_CONTIG_LENGTHS.get(CONTIG_RECODING.get(tasks[i][0], tasks[i][0]), 0)
+    )
+    with ProcessPoolExecutor(min(workers, len(tasks)), mp_context=multiprocessing.get_context('fork')) as pool:
+        futures = {i: pool.submit(_split_regions, job, tasks[i], *paths[i]) for i in order}
+        results = [futures[i].result() for i in range(len(tasks))]
+    total = SplitSummary()
+    for r in results:
+        total.rows_read += r.rows_read
+        total.sites += r.sites
+        total.entries += r.entries
+        for k, n in r.dropped.items():
+            total.dropped[k] = total.dropped.get(k, 0) + n
+    _concat([p[0] for p in paths], sites_path, SITES_SCHEMA)
+    _concat([p[1] for p in paths], entries_path, ENTRIES_SCHEMA)
+    for p in paths:
+        for f in p:
+            os.remove(f)
+    os.rmdir(parts)
+    return total
+
+
+def _split_regions(job, names: list[str], sites_path: str, entries_path: str) -> SplitSummary:
+    """_write_split over the records of the named contigs, read through the index."""
+    import itertools
+    import warnings
+
+    from cyvcf2 import VCF
+
+    vcf = VCF(job[0], gts012=False, lazy=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # 'no intervals found' for a contig the index lists without records
+        records = itertools.chain.from_iterable(vcf('{' + n + '}') for n in names)
+        return _write_split(records, job, sites_path, entries_path, n_samples=len(vcf.samples))
+
+
+def _concat(parts: list[str], out: str, schema: pa.Schema) -> None:
+    with pq.ParquetWriter(out, schema) as w:
+        for p in parts:
+            f = pq.ParquetFile(p)
+            for i in range(f.num_row_groups):
+                w.write_table(f.read_row_group(i))
+
+
+def _write_split(records, job, sites_path: str, entries_path: str, n_samples: int | None = None) -> SplitSummary:
+    """Split the VCF records (a cyvcf2 VCF, or an iterator of its records) into the two files;
+    returns the counts (rows_read, sites, entries, dropped)."""
+    _, plan, loaded_cols, sample_type, batch_rows = job
+    counts = SplitSummary()
+    sites_w = pq.ParquetWriter(sites_path, SITES_SCHEMA)
+    entries_w = pq.ParquetWriter(entries_path, ENTRIES_SCHEMA)
     sites_buf: list[dict] = []
     entries_buf: list[dict] = []
 
@@ -393,10 +486,11 @@ def split_vcf(
             entries_w.write_table(pa.Table.from_pylist(entries_buf, ENTRIES_SCHEMA))
             entries_buf.clear()
 
+    n = n_samples if n_samples is not None else len(records.samples)
     try:
-        for s in _deduplicated(_records(vcf, summary), summary):
+        for s in _deduplicated(_records(records, n, counts), counts):
             if not any(s.gts[i] is not None for i in loaded_cols):
-                summary.dropped['no_called_sample'] = summary.dropped.get('no_called_sample', 0) + 1
+                counts.dropped['no_called_sample'] = counts.dropped.get('no_called_sample', 0) + 1
                 continue
             vid = variant_id(s.contig, s.pos, s.ref, s.alt)
             xp = xpos(s.contig, s.pos)
@@ -411,7 +505,7 @@ def split_vcf(
                     'rsid': s.rsid,
                 }
             )
-            summary.sites += 1
+            counts.sites += 1
             for guid, families in plan:
                 for fam, members in families.items():
                     calls = [_call(m, s, i) for m, i in members]
@@ -429,10 +523,10 @@ def split_vcf(
                             'sign': 1,
                         }
                     )
-                    summary.entries += 1
+                    counts.entries += 1
             flush()
         flush(force=True)
     finally:
         sites_w.close()
         entries_w.close()
-    return summary
+    return counts
