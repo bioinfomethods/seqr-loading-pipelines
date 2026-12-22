@@ -1,4 +1,4 @@
-# name	vcf	sample_type	projects (GUID=pedigree, comma-separated)	[vep fixture: VEP JSON lines for fake_vep.py]
+# name	vcf	sample_type	projects (GUID=pedigree, comma-separated)	[vep fixture: VEP JSON lines for fake_vep.py]	[reference tables: a script that builds them]
 # Paths are relative to the seqr-loading-pipelines root. Every case must be public or synthetic
 # data: golden runs are committed under seqr_ingest/tests/golden/.
 1kg30_wgs	v03_pipeline/var/test/callsets/1kg_30variants.vcf	WGS	R0113_test_project=v03_pipeline/var/test/pedigrees/test_pedigree_3_remap.tsv
@@ -7,3 +7,4 @@ trio_dragen	seqr_ingest/parity/synthetic/trio_dragen.vcf	WGS	R0902_parity_trio=s
 lrs_clair3	seqr_ingest/parity/synthetic/lrs_clair3.vcf	WGS	R0903_parity_lrs=seqr_ingest/parity/synthetic/lrs_clair3.ped.tsv
 edge_ploidy	seqr_ingest/parity/synthetic/edge_ploidy.vcf	WGS	R0904_parity_edge=seqr_ingest/parity/synthetic/edge_ploidy.ped.tsv
 vep_synth	seqr_ingest/parity/synthetic/vep_synth.vcf	WES	R0905_parity_vep=seqr_ingest/parity/synthetic/vep_synth.ped.tsv	seqr_ingest/parity/synthetic/vep_synth.vep.jsonl
+refjoin_synth	seqr_ingest/parity/synthetic/refjoin_synth.vcf	WGS	R0906_parity_refjoin=seqr_ingest/parity/synthetic/refjoin_synth.ped.tsv		seqr_ingest/parity/synthetic_reference.py

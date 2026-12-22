@@ -16,6 +16,7 @@ See [PHASE0.md](PHASE0.md) for the runbook.
 | `run_diff` | The parity harness: a field-by-field diff of two runs by `variantId`, independent of keys |
 | `schemas` | Pinned parquet schemas of the run contract |
 | `clickhouse` | Read-only baseline export, and the checks K2 relies on (`query_id` guard, tunnel-drop experiment) |
+| `refjoin` | The reference-data join (predictions, populations, hgmd, screenRegionType, is_gnomad_gt_5_percent) from the parquet export of the pipeline's reference tables (`hpc/export_reference_data.py`), with DuckDB |
 | `cache`, `cache_stress` | The lock-free shard cache (phase 3 builds on it), and its multi-node stress test |
 
 Run `seqr-ingest --help` for the commands. `hpc/` holds the SLURM and shell wrappers.

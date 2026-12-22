@@ -30,6 +30,7 @@ def cases() -> list[dict]:
                     'projects': dict(p.split('=', 1) for p in projects.split(',')),
                     'golden': os.path.abspath(os.path.join(GOLDEN_ROOT, name)),
                     'vep_fixture': rest[0] if rest and rest[0] else None,
+                    'reference_tables': rest[1] if len(rest) > 1 and rest[1] else None,
                 }
             )
     return out
@@ -118,6 +119,29 @@ def golden_liftover(case: str) -> dict[str, tuple[str | None, int | None]]:
         r['variantId']: (r['liftedOverChrom'], r['liftedOverPos'])
         for r in t.select(['variantId', 'liftedOverChrom', 'liftedOverPos']).to_pylist()
     }
+
+
+REFJOIN_COLUMNS = ('hgmd', 'screenRegionType', 'predictions', 'populations')
+
+
+def golden_refjoin(case: str) -> dict[str, dict]:
+    """variantId -> the reference-data columns of a golden run (refjoin.columns_schema()), with
+    is_gnomad_gt_5_percent taken from the variant's entries (None if it has none)."""
+    root = os.path.join(GOLDEN_ROOT, case)
+    variants = _read_parquet_dir(os.path.join(root, 'new_variants.parquet'))
+    entries = _read_parquet_dir(os.path.join(root, 'new_entries.parquet'))
+    gt5: dict[int, set] = {}
+    for e in entries.select(['key', 'is_gnomad_gt_5_percent']).to_pylist():
+        gt5.setdefault(e['key'], set()).add(e['is_gnomad_gt_5_percent'])
+    out = {}
+    for r in variants.select(['key', 'variantId', *REFJOIN_COLUMNS]).to_pylist():
+        flags = gt5.get(r['key'], set())
+        assert len(flags) <= 1, (case, r['variantId'], flags)
+        out[r['variantId']] = {
+            **{c: r[c] for c in REFJOIN_COLUMNS},
+            'is_gnomad_gt_5_percent': next(iter(flags)) if flags else None,
+        }
+    return out
 
 
 VEP_COLUMNS = {

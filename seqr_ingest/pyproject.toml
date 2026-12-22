@@ -28,8 +28,9 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # The pipeline's GRCh38 -> GRCh37 chain (v03_pipeline/var/liftover), copied so an installed
-# package has it; tests/test_liftover.py checks the copy is identical.
-seqr_ingest = ["data/*.chain.gz"]
+# package has it; tests/test_liftover.py checks the copy is identical. And the GENCODE v44
+# Ensembl -> RefSeq transcript map the pipeline downloads at run time, built with its own loader.
+seqr_ingest = ["data/*.chain.gz", "data/*.tsv.gz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

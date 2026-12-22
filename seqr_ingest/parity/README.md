@@ -56,6 +56,7 @@ One case takes about a minute. Rebuilding a golden run gives the same content
 | `lrs_clair3` | synthetic, Clair3-like | split-row halves, RefCall, phasing. See below |
 | `edge_ploidy` | synthetic, a male and a female | haploid calls on chrX, chrY and chrM, partial calls (`./1`, `1/.`) |
 | `vep_synth` | synthetic, one sample, with a VEP fixture | the VEP transform: transcript ranking and ties, LoF (HC, LC filters, NAGNAG), SpliceRegion, UTRAnnotator, exon/intron, MANE, AlphaMissense, motif and regulatory features, intergenic and upstream-only variants |
+| `refjoin_synth` | synthetic, one sample, with synthetic reference tables (`synthetic_reference.py`) | the reference join: exact-allele matches, multi-allelic reference rows, dbNSFP's chrM filter, missing enum ids, NaN, missing rows vs rows of missing fields, the 5% gnomAD cutoff at exactly 0.05, interval edges, overlapping intervals, HGMD |
 
 The synthetic VCFs and pedigrees in `synthetic/` are written by `synthetic_vcfs.py`, which says
 beside every row what it is for. Change a case there, rerun it, then rerun `make_goldens.sh` for
@@ -126,6 +127,34 @@ is standard (1-22, X, Y, M, without `chr`), as `exports/fields.py` does. Two che
 
 The goldens' `liftedOverChrom`/`liftedOverPos` come from the real chain (not mocked), and
 `tests/test_liftover.py` checks every case through `vcf_split`.
+
+## Reference-data parity
+
+`seqr_ingest.refjoin` joins vcf_split's sites to the parquet export of the reference tables
+(`hpc/export_reference_data.py`, the script that exports MCRI's real tables). `make_refjoin_fixtures.sh`
+runs that script on the pipeline's test tables and on the synthetic tables, into
+`tests/data/refjoin/`, and `tests/test_refjoin.py` checks every golden's `hgmd`, `screenRegionType`,
+`predictions`, `populations` and `is_gnomad_gt_5_percent` against them. The golden runs join HGMD
+(`ACCESS_PRIVATE_REFERENCE_DATASETS` is on in `hail_golden.py`); MCRI's production runs do not,
+so `refjoin` leaves it missing unless asked.
+
+What the goldens showed, beyond the field mapping in `exports/fields.py`:
+
+- A population with no reference row is missing as a whole (`populations.exac` is null), not a
+  struct of missing fields; a row whose fields are all missing gives the struct.
+- `is_gnomad_gt_5_percent` compares the float32 as a double: 0.05 stored as float32 is above 0.05.
+  NaN and missing are false.
+- **Interval match order.** Hail's interval join returns a variant's matching intervals in the
+  order of an internal priority queue (by interval end), which depends on the other variants in
+  the partition, not in table order. Where a variant's matches give different answers in different
+  orders, Hail's answer is not a function of the variant. `refjoin` takes table order and counts
+  such variants (`order_dependent`); refjoin_synth has two where Hail's pick differs
+  (`HAIL_ORDER_ARTIFACTS` in the test). Real SCREEN and constraint intervals are expected not to
+  overlap at all (the pipeline builds both half-open from BED-style files), so no variant would be
+  affected; `seqr-ingest refjoin-check` counts overlaps in an export.
+
+To rebuild after changing the synthetic tables: `make_goldens.sh refjoin_synth`, then
+`make_refjoin_fixtures.sh` (both in the pipeline environment).
 
 ## Adding a case
 

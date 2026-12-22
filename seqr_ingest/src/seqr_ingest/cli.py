@@ -162,6 +162,45 @@ def cmd_liftover(a) -> int:
     return 0
 
 
+def cmd_refjoin(a) -> int:
+    from seqr_ingest.refjoin import RefJoinError, refjoin_file
+
+    try:
+        stats = refjoin_file(
+            a.sites, a.ref, a.out, a.hgmd, threads=a.threads, memory_limit=a.memory_limit, temp_dir=a.temp_dir
+        )
+    except RefJoinError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    _write_json(stats, a.json)
+    if any(stats['order_dependent'].values()):
+        print(
+            f"warning: interval matches whose answer depends on Hail's internal order: {stats['order_dependent']}",
+            file=sys.stderr,
+        )
+    print(f'{stats["variants"]} variants')
+    return 0
+
+
+def cmd_refjoin_check(a) -> int:
+    from seqr_ingest.refjoin import RefJoinError, check_intervals, find_export
+
+    try:
+        export = find_export(a.ref, a.hgmd)
+        report = {
+            'datasets': {
+                name: {'path': path, 'version': m['version'], 'counts': m.get('counts')}
+                for name, (path, m) in export.items()
+            },
+            'intervals': check_intervals(a.ref),
+        }
+    except RefJoinError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    _print_json(report)
+    return 0
+
+
 def cmd_runs_index(a) -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -329,6 +368,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--out', required=True)
     s.add_argument('--chain', help="GRCh38 -> GRCh37 chain (default: the pipeline's, shipped with seqr-ingest)")
     s.set_defaults(func=cmd_liftover)
+
+    s = sub.add_parser(
+        'refjoin',
+        help='sites -> the reference-data columns (predictions, populations, ...), as the Hail pipeline joins them',
+    )
+    s.add_argument('--sites', required=True, help='sites.parquet from split-vcf')
+    s.add_argument('--ref', required=True, help='the reference export root (export_reference_data.py --out)')
+    s.add_argument('--out', required=True)
+    s.add_argument('--hgmd', action='store_true', help="join HGMD (MCRI's runs do not: it stays missing)")
+    s.add_argument('--threads', type=int, help='DuckDB threads (default: all cores)')
+    s.add_argument('--memory-limit', help="DuckDB memory limit, e.g. '16GB' (default: 80%% of RAM)")
+    s.add_argument('--temp-dir', help='DuckDB spill directory (node-local disk)')
+    s.add_argument('--json', help='write the stats (matches per dataset, versions) here')
+    s.set_defaults(func=cmd_refjoin)
+
+    s = sub.add_parser(
+        'refjoin-check', help='check a reference export: one finished version per dataset, interval overlaps'
+    )
+    s.add_argument('--ref', required=True, help='the reference export root')
+    s.add_argument('--hgmd', action='store_true', help='require HGMD too')
+    s.set_defaults(func=cmd_refjoin_check)
 
     s = sub.add_parser('runs-index', help='index run directories and map the baseline to them')
     s.add_argument('runs_root')

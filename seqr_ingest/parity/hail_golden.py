@@ -13,7 +13,9 @@ Only what cannot run here is replaced:
   come from VEP are not compared. With --vep-fixture the real hl.vep runs instead, against
   fake_vep.py answering from a fixture of VEP JSON, and the VEP fields are compared.
 - reference data: the pipeline's small test tables (v03_pipeline/var/test/reference_datasets),
-  so most populations and predictions are missing.
+  so most populations and predictions are missing; or, with --reference-tables, a directory of
+  invented tables in the same layout (synthetic_reference.py). HGMD is joined, as
+  ACCESS_PRIVATE_REFERENCE_DATASETS is on here (it is off in MCRI's production runs).
 - the ClinGen allele registry (no CAIDs) and the GENCODE to RefSeq map (empty).
 Validations are skipped as MCRI's production runs skip them: each of SKIPPABLE_VALIDATIONS by
 name, not `ALL_VALIDATIONS`. The difference matters: only when `validate_no_duplicate_variants`
@@ -83,6 +85,8 @@ def run(
     keep_root: bool,
     vep_fixture: str | None = None,
     validations_to_skip: list[str] | None = None,
+    reference_tables: str | None = None,
+    reference_tables_from: str | None = None,
 ) -> dict:
     root = tempfile.mkdtemp(prefix='hail_golden_')
     _set_data_root(root)
@@ -115,7 +119,7 @@ def run(
     genome, dataset, stype = ReferenceGenome.GRCh38, DatasetType.SNV_INDEL, SampleType(sample_type)
 
     # The pipeline's test reference tables, as MockedReferenceDatasetsTestCase copies them.
-    ref_src = os.path.join('v03_pipeline/var/test/reference_datasets', genome.value)
+    ref_src = reference_tables or os.path.join('v03_pipeline/var/test/reference_datasets', genome.value)
     for name in os.listdir(ref_src):
         shutil.copytree(
             os.path.join(ref_src, name),
@@ -179,6 +183,7 @@ def run(
         'sample_type': sample_type,
         'run_id': run_id,
         'mocked': [*([] if vep_fixture else ['vep']), 'reference_datasets', 'caids', 'gencode_refseq'],
+        **({'reference_tables': reference_tables_from} if reference_tables_from else {}),
         **({'vep_fixture': os.path.relpath(os.path.abspath(vep_fixture))} if vep_fixture else {}),
         'hail_version': hl.version(),
     }
@@ -208,6 +213,15 @@ def main(argv=None) -> int:
         help='VEP JSON lines to answer VEP from (parity/fake_vep.py) instead of the mock VEP record',
     )
     p.add_argument(
+        '--reference-tables',
+        help='a directory laid out like v03_pipeline/var/test/reference_datasets/GRCh38 to use instead '
+        'of the test tables (e.g. built by synthetic_reference.py)',
+    )
+    p.add_argument(
+        '--reference-tables-from',
+        help='what built --reference-tables, recorded in golden.json',
+    )
+    p.add_argument(
         '--validations-to-skip',
         nargs='+',
         help="override the default (every skippable validation named); e.g. 'all', as MCRI's "
@@ -215,7 +229,18 @@ def main(argv=None) -> int:
     )
     a = p.parse_args(argv)
     projects = dict(x.split('=', 1) for x in a.project)
-    info = run(a.vcf, projects, a.sample_type, a.out, a.run_id, a.keep_root, a.vep_fixture, a.validations_to_skip)
+    info = run(
+        a.vcf,
+        projects,
+        a.sample_type,
+        a.out,
+        a.run_id,
+        a.keep_root,
+        a.vep_fixture,
+        a.validations_to_skip,
+        a.reference_tables,
+        a.reference_tables_from,
+    )
     print(json.dumps(info, indent=1))
     return 0
 

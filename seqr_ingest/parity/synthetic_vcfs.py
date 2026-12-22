@@ -615,6 +615,40 @@ def vep_synth() -> None:
             f.write(json.dumps({'input': f'chr1\t{pos}\t.\t{ref}\t{alt}', **rec}) + '\n')
 
 
+def refjoin_synth() -> None:
+    """Variants for the reference join, against the synthetic reference tables of
+    synthetic_reference.py (which say what each reference row is for)."""
+    fmt = ['GT', 'AD', 'GQ']
+    het, hom = '0/1:5,5:40', '1/1:0,9:27'
+    rows = [
+        ('chr1', 1200100, '.', 'A', 'G', 'PASS', [het], 'in every variant table; gnomAD genomes 6%'),
+        ('chr1', 1200200, '.', 'C', 'T', 'PASS', [het], 'gnomAD genomes exactly 5% (float32)'),
+        ('chr1', 1200300, '.', 'G', 'A', 'PASS', [het], 'gnomAD genomes row all missing; exomes AF NaN'),
+        ('chr1', 1200400, '.', 'T', 'C', 'PASS', [het], 'gnomAD genomes NaN'),
+        ('chr1', 1200500, '.', 'A', 'C', 'PASS', [het], 'reference rows multi-allelic: no match'),
+        ('chr1', 1200600, '.', 'A', 'G,T', 'PASS', ['1/2:0,5,5:40'], 'split: only A>G in the tables'),
+        ('chr1', 1200700, '.', 'AT', 'A', 'PASS', [het], 'deletion; gnomAD genomes 4.99%'),
+        ('chr1', 1200800, '.', 'C', 'G', 'PASS', [het], 'enum ids missing, NaN scores'),
+        ('chr1', 1200900, '.', 'G', 'T', 'PASS', [het], 'in no table'),
+        ('chr1', 1201000, '.', 'T', 'A', 'PASS', [het], 'same locus as a dbNSFP row, other alt'),
+        ('chr2', 2999, '.', 'A', 'G', 'PASS', [het], 'before every interval'),
+        ('chr2', 3000, '.', 'A', 'G', 'PASS', [het], 'closed start; constraint z_score missing'),
+        ('chr2', 3055, '.', 'A', 'G', 'PASS', [het], 'two SCREEN, three constraint intervals'),
+        ('chr2', 3100, '.', 'A', 'G', 'PASS', [het], 'open end, open start and closed start at 3100'),
+        ('chr2', 3101, '.', 'A', 'G', 'PASS', [het], 'three SCREEN intervals, two with the same start'),
+        ('chr2', 3200, '.', 'A', 'G', 'PASS', [het], 'closed end'),
+        ('chr2', 3250, '.', 'A', 'G', 'PASS', [het], 'one interval of each'),
+        ('chr2', 3300, '.', 'A', 'G', 'PASS', [het], 'closed end after an open start'),
+        ('chr2', 3455, '.', 'A', 'G', 'PASS', [het], 'first SCREEN match has no region types'),
+        ('chr2', 3600, '.', 'A', 'G', 'PASS', [het], 'one-position intervals'),
+        ('chr2', 3601, '.', 'A', 'G', 'PASS', [het], 'after every interval'),
+        ('chrX', 6000000, '.', 'G', 'C', 'PASS', [hom], 'chrX: hemizygous counts, HGMD'),
+        ('chrM', 3000, '.', 'A', 'G', 'PASS', ['1/1:0,50:99'], 'chrM: dbNSFP filtered, Eigen kept'),
+    ]
+    _write_vcf('refjoin_synth.vcf', fmt, ['RJ_1'], rows)
+    _write_pedigree('refjoin_synth.ped.tsv', 'R0906_parity_refjoin', [('pr1_1', 'RJ_1', '', '', 'F')], False)
+
+
 def main() -> None:
     os.makedirs(OUT, exist_ok=True)
     wes_gatk()
@@ -622,6 +656,7 @@ def main() -> None:
     lrs_clair3()
     edge_ploidy()
     vep_synth()
+    refjoin_synth()
 
 
 if __name__ == '__main__':
