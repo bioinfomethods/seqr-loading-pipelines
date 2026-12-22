@@ -43,16 +43,18 @@ class Settings:
     chain: str = liftover.DEFAULT_CHAIN
     io_threads: int = refstore.IO_THREADS
     vep_chunk_size: int = 20_000
+    vep_workers: int = 0  # VEP processes at once; 0: vep_runner.default_workers()
 
 
 def default_run_vep(settings: Settings):
     """run_vep(sites, out_path) with the pipeline's VEP config."""
-    from seqr_ingest.vep_runner import VepConfig, run_vep
+    from seqr_ingest.vep_runner import VepConfig, default_workers, run_vep
 
     cfg = VepConfig.load(settings.vep_config)
+    workers = settings.vep_workers or default_workers()
 
     def run(sites: list[dict], out_path: str):
-        return dataclasses.asdict(run_vep(cfg, sites, out_path, chunk_size=settings.vep_chunk_size))
+        return dataclasses.asdict(run_vep(cfg, sites, out_path, chunk_size=settings.vep_chunk_size, workers=workers))
 
     return run
 
@@ -107,9 +109,13 @@ def annotate_vcf(
         t = time.time()
         d = os.path.join(work, contig)
         os.makedirs(d)
+        timing: dict[str, float] = {}
+        lap = _lap(timing)
         sites, entries = assemble.read_contig(sites_path, entries_path, contig)
+        lap('read_split')
         stats = {'sites': sites.num_rows}
         hits, st = ann_cache.lookup(sites['variantId'], threads=settings.io_threads)
+        lap('annotation_lookup')
         stats['annotation_hits'] = st['found']
         hits_path = os.path.join(d, 'annotation_hits.parquet')
         pq.write_table(hits, hits_path)
@@ -119,6 +125,7 @@ def annotate_vcf(
             misses_path = os.path.join(d, 'misses.parquet')
             pq.write_table(misses, misses_path)
             vhits, vst = vep_cache.lookup(misses['variantId'], threads=settings.io_threads)
+            lap('vep_lookup')
             stats['vep_hits'] = vst['found']
             vep_files = []
             if vhits.num_rows:
@@ -129,24 +136,32 @@ def annotate_vcf(
             if to_vep.num_rows:
                 vep_files.append(os.path.join(d, 'vep.jsonl.gz'))
                 run_vep(to_vep.select(['variantId', 'chrom', 'pos', 'ref', 'alt']).to_pylist(), vep_files[-1])
+                lap('vep')
                 vep_cache.publish(vep_rows(vep_files[-1]))
+                lap('vep_publish')
             vt = os.path.join(d, 'vep_columns.parquet')
             vep_transform.transform_file(vep_files, schema_str, vt, refseq)
+            lap('vep_transform')
             rj = os.path.join(d, 'refjoin.parquet')
             rj_stats = refjoin.refjoin_file(
                 misses_path, settings.ref_root, rj, settings.include_hgmd, io_threads=settings.io_threads
             )
+            lap('refjoin')
             if any(rj_stats['order_dependent'].values()):
                 stats['order_dependent'] = rj_stats['order_dependent']
             lo = os.path.join(d, 'liftover.parquet')
             liftover.liftover_file(misses_path, lo, settings.chain)
+            lap('liftover')
             rows = annotation_rows(pq.read_table(vt), pq.read_table(rj), pq.read_table(lo))
             rows_path = os.path.join(d, 'annotation_rows.parquet')
             pq.write_table(rows, rows_path)
             ann_cache.publish(rows)
+            lap('annotation_publish')
             paths.append(rows_path)
         stats.update(assemble.assemble_contig(sites, entries, paths, contig, staging))
+        lap('assemble')
         stats['seconds'] = round(time.time() - t, 1)
+        stats['timing'] = timing
         report['contigs'][contig] = stats
         log(f'{contig}: {json.dumps(stats)}')
 
@@ -165,6 +180,18 @@ def annotate_vcf(
     report['seconds'] = round(time.time() - t_start, 1)
     shutil.rmtree(work, ignore_errors=True)
     return report
+
+
+def _lap(timing: dict[str, float]):
+    """lap(name) records the seconds since the previous lap (or since _lap) as timing[name]."""
+    last = [time.perf_counter()]
+
+    def lap(name: str) -> None:
+        now = time.perf_counter()
+        timing[name] = round(now - last[0], 1)
+        last[0] = now
+
+    return lap
 
 
 def _not_in(table, found):

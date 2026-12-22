@@ -115,13 +115,13 @@ def cmd_vep_run(a) -> int:
 
     import pyarrow.parquet as pq
 
-    from seqr_ingest.vep_runner import VepConfig, VepRunError, run_vep
+    from seqr_ingest.vep_runner import VepConfig, VepRunError, default_workers, run_vep
 
     cfg = VepConfig.load(a.config)
     cols = ['variantId', 'chrom', 'pos', 'ref', 'alt']
     sites = (r for b in pq.ParquetFile(a.sites).iter_batches(columns=cols) for r in b.to_pylist())
     try:
-        summary = run_vep(cfg, sites, a.out, chunk_size=a.chunk_size)
+        summary = run_vep(cfg, sites, a.out, chunk_size=a.chunk_size, workers=a.workers or default_workers())
     except VepRunError as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
@@ -349,6 +349,7 @@ def cmd_annotate(a) -> int:
         include_hgmd=a.hgmd,
         io_threads=a.io_threads,
         vep_chunk_size=a.vep_chunk_size,
+        vep_workers=a.vep_workers,
     )
     projects = dict(p.split('=', 1) for p in a.project)
 
@@ -518,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--sites', required=True, help='sites.parquet from split-vcf (or any variantId/chrom/pos/ref/alt)')
     s.add_argument('--out', required=True, help='vep.jsonl.gz to write')
     s.add_argument('--chunk-size', type=int, default=20_000, help='variants per VEP process')
+    s.add_argument('--workers', type=int, default=0, help='VEP processes at once (default: the CPUs available, at most 16)')
     s.set_defaults(func=cmd_vep_run)
 
     s = sub.add_parser('vep-transform', help="raw VEP JSON -> seqr's VEP columns (parquet)")
@@ -591,7 +593,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--hgmd', action='store_true', help="join HGMD (MCRI's runs do not)")
     s.add_argument('--work', required=True, help='working directory (node-local disk)')
     s.add_argument('--io-threads', type=int, default=32)
-    s.add_argument('--vep-chunk-size', type=int, default=20_000)
+    s.add_argument('--vep-chunk-size', type=int, default=20_000, help='most variants per VEP process')
+    s.add_argument(
+        '--vep-workers', type=int, default=0, help='VEP processes at once (default: the CPUs available, at most 16)'
+    )
     s.add_argument('--json', help='write the report (per-contig counts and times) here')
     s.set_defaults(func=cmd_annotate)
 

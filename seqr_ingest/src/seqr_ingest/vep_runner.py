@@ -14,7 +14,9 @@ tolerate_parse_error, lines that are not JSON are skipped and variants VEP gave 
 get no record (missing annotations), but if no variant at all gets a record the run fails.
 
 The chunk size does not change results: VEP annotates each variant on its own. Hail runs a
-process per 1000 variants; larger chunks spare VEP's start-up time.
+process per 1000 variants; larger chunks spare VEP's start-up time. Up to `workers` chunks run
+at once (one VEP process each, as Hail runs partitions at once); the output is written in input
+order whatever order they finish in, so it does not depend on the number of workers.
 
 Raw records are kept (vep.jsonl.gz: {"variantId", "vep"}) so that the transform can be rerun
 without VEP. vep_transform turns them into seqr's columns.
@@ -26,6 +28,7 @@ import gzip
 import json
 import os
 import subprocess
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
@@ -39,6 +42,11 @@ PLUGIN_KEYS = {
     'SpliceRegion': 'spliceregion',
     'UTRAnnotator': 'fiveutr_consequence',
 }
+
+
+MAX_DEFAULT_WORKERS = 16
+# Chunks are made smaller to give every worker one, but not below this (VEP start-up time).
+MIN_CHUNK = 2_000
 
 
 class VepRunError(Exception):
@@ -102,6 +110,32 @@ def _plugin_keys_seen(rec: dict) -> set[str]:
     return seen
 
 
+def default_workers() -> int:
+    """VEP processes to run at once: the CPUs this process may use, at most MAX_DEFAULT_WORKERS
+    (each VEP process with its plugins takes ~1-2 GB)."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, MAX_DEFAULT_WORKERS))
+
+
+def chunk_size_for(n_sites: int | None, chunk_size: int, workers: int) -> int:
+    """chunk_size, made smaller (not below MIN_CHUNK) when that gives every worker a chunk."""
+    if n_sites is None or workers <= 1:
+        return chunk_size
+    return max(min(chunk_size, -(-n_sites // workers)), min(chunk_size, MIN_CHUNK))
+
+
+def _merge(into: VepRunSummary, part: VepRunSummary) -> None:
+    into.chunks += part.chunks
+    into.unparsed_lines += part.unparsed_lines
+    into.unmatched_records += part.unmatched_records
+    for k, n in part.plugin_key_counts.items():
+        into.plugin_key_counts[k] += n
+    into.stderr_tail = part.stderr_tail
+
+
 def run_chunk(config: VepConfig, chunk: list[dict], summary: VepRunSummary) -> dict[str, dict]:
     """VEP one chunk of sites ({variantId, chrom, pos, ref, alt}); variantId -> raw record."""
     by_key = {}
@@ -154,18 +188,49 @@ def run_vep(
     sites: Iterable[dict],
     out_path: str,
     chunk_size: int = 20_000,
+    workers: int = 1,
 ) -> VepRunSummary:
-    """VEP every site and write {"variantId", "vep"} JSON lines (gzip) to out_path."""
+    """VEP every site and write {"variantId", "vep"} JSON lines (gzip) to out_path, running up
+    to `workers` VEP processes at once. With a list of sites, chunks are made smaller (see
+    chunk_size_for) so that every worker gets one."""
+    from concurrent.futures import ThreadPoolExecutor
+
     summary = VepRunSummary()
+    size = chunk_size_for(len(sites) if isinstance(sites, list) else None, chunk_size, workers)
     tmp = out_path + '.tmp'
-    with gzip.open(tmp, 'wt') as fh:
-        for chunk in _chunks(sites, chunk_size):
-            records = run_chunk(config, chunk, summary)
-            for s in chunk:
-                rec = records.get(s['variantId'])
-                summary.variants += 1
-                summary.with_record += rec is not None
-                fh.write(json.dumps({'variantId': s['variantId'], 'vep': rec}) + '\n')
+
+    def one(chunk: list[dict]) -> tuple[list[dict], dict[str, dict], VepRunSummary]:
+        part = VepRunSummary()
+        return chunk, run_chunk(config, chunk, part), part
+
+    def write(fh, done) -> None:
+        chunk, records, part = done
+        _merge(summary, part)
+        for s in chunk:
+            rec = records.get(s['variantId'])
+            summary.variants += 1
+            summary.with_record += rec is not None
+            fh.write(json.dumps({'variantId': s['variantId'], 'vep': rec}) + '\n')
+
+    try:
+        with gzip.open(tmp, 'wt') as fh, ThreadPoolExecutor(max(1, workers)) as pool:
+            pending: deque = deque()
+            try:
+                for chunk in _chunks(sites, size):
+                    # At most two chunks per worker in flight; results are written in order.
+                    while len(pending) >= 2 * max(1, workers):
+                        write(fh, pending.popleft().result())
+                    pending.append(pool.submit(one, chunk))
+                while pending:
+                    write(fh, pending.popleft().result())
+            except BaseException:
+                for f in pending:
+                    f.cancel()
+                raise
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     if summary.variants and not summary.with_record:
         os.remove(tmp)
         raise VepRunError(

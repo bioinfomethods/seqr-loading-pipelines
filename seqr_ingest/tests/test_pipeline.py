@@ -139,6 +139,16 @@ def test_vep_level_spares_vep_when_annotation_version_changes(tmp_path):
     second = _annotate(case, settings, 'run2')
     st = second['contigs']['chr1']
     assert st['annotation_hits'] == 0 and st['vep_hits'] == st['sites'] and st['vep_run'] == 0
+    assert set(st['timing']) == {
+        'read_split',
+        'annotation_lookup',
+        'vep_lookup',
+        'vep_transform',
+        'refjoin',
+        'liftover',
+        'annotation_publish',
+        'assemble',
+    }  # no VEP ran, so no 'vep' or 'vep_publish'
 
 
 def test_runs_are_never_rewritten(tmp_path):

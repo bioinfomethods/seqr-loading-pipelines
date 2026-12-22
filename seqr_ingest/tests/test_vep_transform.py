@@ -194,3 +194,54 @@ def test_non_json_lines_skipped_and_missing_variants_kept(tmp_path):
         rows = [json.loads(x) for x in fh]
     assert [r['variantId'] for r in rows] == ['1-100-A-G', 'M-5-C-T']
     assert rows[1]['vep'] is None
+
+
+# Echoes each input line as a record; the chunk holding position 1 sleeps, so that later chunks
+# finish first. Exits 5 if the chunk holds position 13.
+_ECHO = r"""
+in=$(grep -v '^#')
+echo "$in" | grep -qP '^chr1\t13\t' && { echo bad >&2; exit 5; }
+echo "$in" | grep -qP '^chr1\t1\t' && sleep 0.5
+echo "$in" | while IFS=$'\t' read -r c p _ r a _; do
+  printf '{"input": "%s\\t%s\\t.\\t%s\\t%s\\t.\\t.\\tGT", "most_severe_consequence": "x%s"}\n' "$c" "$p" "$r" "$a" "$p"
+done
+"""
+
+
+def _many(n):
+    return [{'variantId': f'1-{i}-A-G', 'chrom': '1', 'pos': i, 'ref': 'A', 'alt': 'G'} for i in range(1, n + 1)]
+
+
+def test_parallel_output_is_in_input_order_and_matches_serial(tmp_path):
+    cfg = _script(tmp_path, _ECHO)
+    serial = vep_runner.run_vep(cfg, _many(12), str(tmp_path / 's.jsonl.gz'), chunk_size=3)
+    par = vep_runner.run_vep(cfg, _many(12), str(tmp_path / 'p.jsonl.gz'), chunk_size=3, workers=4)
+    with gzip.open(tmp_path / 's.jsonl.gz', 'rt') as a, gzip.open(tmp_path / 'p.jsonl.gz', 'rt') as b:
+        assert a.read() == b.read()
+    assert (
+        (par.variants, par.with_record, par.chunks)
+        == (serial.variants, serial.with_record, serial.chunks)
+        == (
+            12,
+            12,
+            4,
+        )
+    )
+
+
+def test_a_failing_chunk_fails_a_parallel_run(tmp_path):
+    cfg = _script(tmp_path, _ECHO)
+    with pytest.raises(vep_runner.VepRunError, match='exited 5'):
+        vep_runner.run_vep(cfg, _many(16), str(tmp_path / 'v.jsonl.gz'), chunk_size=3, workers=4)
+    assert not (tmp_path / 'v.jsonl.gz').exists()
+    assert not (tmp_path / 'v.jsonl.gz.tmp').exists()
+
+
+def test_chunks_shrink_to_give_every_worker_one():
+    f = vep_runner.chunk_size_for
+    assert f(540_000, 20_000, 16) == 20_000
+    assert f(100_000, 20_000, 16) == 6_250
+    assert f(1_000, 20_000, 16) == 2_000
+    assert f(1_000, 500, 16) == 500
+    assert f(100_000, 20_000, 1) == 20_000
+    assert f(None, 20_000, 16) == 20_000
