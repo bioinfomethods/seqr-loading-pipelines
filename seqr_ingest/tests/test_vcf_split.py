@@ -152,6 +152,7 @@ def test_family_with_missing_sample_is_skipped(tmp_path):
     summary = vcf_split.split_vcf(vcf, [project], 'WES', str(tmp_path / 'o'))
     assert summary.family_samples == {'f1': ['S1']}
     assert summary.missing_samples == {'P1': {'f2': ['S3']}}
+    assert summary.failed_families == {'f2': ['S2', 'S3']}
     _, entries = golden.split_rows(str(tmp_path / 'o'))
     assert [e['family_guid'] for e in entries] == ['f1']
 

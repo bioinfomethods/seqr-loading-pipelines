@@ -25,6 +25,7 @@ Hail behaviours kept on purpose (each checked against Hail 0.2.136):
 
 from __future__ import annotations
 
+import os
 import re
 
 import numpy as np
@@ -53,6 +54,21 @@ REG_TERM_ID = {t: i for i, t in enumerate(E.REGULATORY_CONSEQUENCE_TERMS)}
 REG_BIOTYPE_ID = {t: i for i, t in enumerate(E.REGULATORY_BIOTYPES)}
 FIVEUTR_ID = {t: i for i, t in enumerate(E.FIVEUTR_CONSEQUENCES)}
 LOF_FILTER_ID = {t: i for i, t in enumerate(E.LOF_FILTERS)}
+
+
+# The pipeline's GENCODE v44 Ensembl transcript -> RefSeq map, shipped with the package.
+DEFAULT_REFSEQ_MAP = os.path.join(os.path.dirname(__file__), 'data', 'gencode_v44_ensembl_to_refseq.tsv.gz')
+
+
+def load_refseq_map(path: str | None) -> dict:
+    """A TSV (optionally gzipped) of Ensembl transcript ID -> RefSeq ID; {} for None."""
+    if not path:
+        return {}
+    import gzip
+
+    opener = gzip.open if path.endswith('.gz') else open
+    with opener(path, 'rt') as fh:
+        return dict(line.rstrip('\n').split('\t')[:2] for line in fh if line.strip())
 
 
 class VepTransformError(Exception):

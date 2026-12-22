@@ -135,12 +135,9 @@ def cmd_vep_run(a) -> int:
 
 def cmd_vep_transform(a) -> int:
     from seqr_ingest.vep_runner import VepConfig
-    from seqr_ingest.vep_transform import VepTransformError, transform_file
+    from seqr_ingest.vep_transform import VepTransformError, load_refseq_map, transform_file
 
-    refseq = {}
-    if a.refseq_map:
-        with open(a.refseq_map) as fh:
-            refseq = dict(line.rstrip('\n').split('\t')[:2] for line in fh if line.strip())
+    refseq = load_refseq_map(a.refseq_map)
     try:
         n = transform_file(a.vep, VepConfig.load(a.config).schema, a.out, refseq)
     except VepTransformError as e:
@@ -327,6 +324,44 @@ def cmd_cache_compact(a) -> int:
     cache = _cache(a)
     report = cache.compact(min_shards=a.min_shards, max_merge_bytes=a.max_merge_mb << 20, grace_s=a.grace)
     _print_json({'compacted': report, 'now': cache.summary()})
+    return 0
+
+
+def cmd_annotate(a) -> int:
+    from seqr_ingest.assemble import AssembleError
+    from seqr_ingest.pipeline import Settings, annotate_vcf
+    from seqr_ingest.refjoin import RefJoinError
+    from seqr_ingest.variant_cache import CacheError
+    from seqr_ingest.vcf_split import VcfSplitError
+    from seqr_ingest.vep_runner import VepRunError
+    from seqr_ingest.vep_transform import DEFAULT_REFSEQ_MAP, VepTransformError
+
+    refseq = None if a.refseq_map == 'none' else (a.refseq_map or DEFAULT_REFSEQ_MAP)
+    settings = Settings(
+        runs_root=a.runs,
+        cache_root=a.cache,
+        ref_root=a.ref,
+        vep_config=a.vep_config,
+        work_dir=a.work,
+        vep_files=a.vep_file or [],
+        vep_dirs=a.vep_dir or [],
+        refseq_map=refseq,
+        include_hgmd=a.hgmd,
+        io_threads=a.io_threads,
+        vep_chunk_size=a.vep_chunk_size,
+    )
+    projects = dict(p.split('=', 1) for p in a.project)
+
+    def log(msg):
+        print(msg, file=sys.stderr, flush=True)
+
+    try:
+        report = annotate_vcf(a.vcf, projects, a.sample_type, a.run_id, settings, a.assay, log=log)
+    except (AssembleError, CacheError, RefJoinError, VcfSplitError, VepRunError, VepTransformError) as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    _write_json(report, a.json)
+    print(f"{report['run_dir']} in {report['seconds']} s")
     return 0
 
 
@@ -537,6 +572,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--ref', required=True, help='the reference export root')
     s.add_argument('--hgmd', action='store_true', help='require HGMD too')
     s.set_defaults(func=cmd_refjoin_check)
+
+    s = sub.add_parser(
+        'annotate', help='VCF -> run directory: every stage (split, cache, VEP, refjoin, liftover, assemble) on one node'
+    )
+    s.add_argument('--vcf', required=True)
+    s.add_argument('--project', action='append', required=True, metavar='GUID=PEDIGREE_TSV')
+    s.add_argument('--sample-type', required=True, choices=['WES', 'WGS'], help='LRS runs load as WGS')
+    s.add_argument('--assay', default='', choices=['', 'LRS'], help="'LRS' for long read (metadata.json)")
+    s.add_argument('--run-id', required=True)
+    s.add_argument('--runs', required=True, help='runs root: the run is written to <runs>/<run-id>')
+    s.add_argument('--cache', required=True, help='variant cache root')
+    s.add_argument('--ref', required=True, help='reference data root (the compacted export)')
+    s.add_argument('--vep-config', required=True, help="the pipeline's vep-GRCh38.json")
+    s.add_argument('--vep-file', action='append', help='a file the VEP command uses (image, wrapper): for vep_version')
+    s.add_argument('--vep-dir', action='append', help='VEP cache or plugin data directory: for vep_version')
+    s.add_argument('--refseq-map', help="Ensembl -> RefSeq TSV (default: the pipeline's GENCODE v44 map; 'none' for none)")
+    s.add_argument('--hgmd', action='store_true', help="join HGMD (MCRI's runs do not)")
+    s.add_argument('--work', required=True, help='working directory (node-local disk)')
+    s.add_argument('--io-threads', type=int, default=32)
+    s.add_argument('--vep-chunk-size', type=int, default=20_000)
+    s.add_argument('--json', help='write the report (per-contig counts and times) here')
+    s.set_defaults(func=cmd_annotate)
 
     s = sub.add_parser('versions', help='the vep_version and annotation_version naming the variant cache levels')
     s.add_argument('--vep-config', required=True, help="the pipeline's vep-GRCh38.json")

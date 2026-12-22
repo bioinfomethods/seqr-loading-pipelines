@@ -136,6 +136,7 @@ class Project:
 class SplitSummary:
     family_samples: dict[str, list[str]] = field(default_factory=dict)
     missing_samples: dict[str, dict[str, list[str]]] = field(default_factory=dict)  # project -> family -> samples
+    failed_families: dict[str, list[str]] = field(default_factory=dict)  # family -> all its samples, sorted
     rows_read: int = 0
     sites: int = 0
     entries: int = 0
@@ -367,9 +368,10 @@ def split_vcf(
             missing = [m for m in members if m not in seqr_to_vcf]
             if missing:
                 summary.missing_samples.setdefault(p.guid, {})[fam] = missing
+                summary.failed_families[fam] = sorted(members)
                 continue
             loadable[fam] = [(m, seqr_to_vcf[m]) for m in members]
-            summary.family_samples[fam] = members
+            summary.family_samples[fam] = sorted(members)  # as Hail's metadata.json lists them
         plan.append((p.guid, loadable))
     if not any(loadable for _, loadable in plan):
         raise VcfSplitError(
