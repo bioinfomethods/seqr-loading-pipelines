@@ -13,8 +13,10 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$DEST"
 
 if command -v uv >/dev/null 2>&1; then
-    uv venv --python 3.11 "$DEST/venv"
-    uv pip install --python "$DEST/venv/bin/python" "$SRC"
+    # --allow-existing: rerunning updates the venv. --reinstall-package: the version number does not
+    # change with the code, and uv would otherwise keep (or reuse its cached build of) the old one.
+    uv venv --allow-existing --python 3.11 "$DEST/venv"
+    uv pip install --python "$DEST/venv/bin/python" --reinstall-package seqr-ingest "$SRC"
 else
     PY=${PYTHON:-python3}
     "$PY" - <<'EOF' || { echo "python3 >= 3.10 needed (set PYTHON=/path/to/python3.11, or install uv)"; exit 1; }
@@ -23,6 +25,7 @@ sys.exit(0 if sys.version_info >= (3, 10) else 1)
 EOF
     "$PY" -m venv "$DEST/venv"
     "$DEST/venv/bin/pip" install --upgrade pip
+    "$DEST/venv/bin/pip" install --force-reinstall --no-deps "$SRC"
     "$DEST/venv/bin/pip" install "$SRC"
 fi
 
