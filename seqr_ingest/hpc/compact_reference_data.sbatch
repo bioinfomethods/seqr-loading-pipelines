@@ -17,6 +17,7 @@
 #   SORT_TMP      DuckDB's spill directory for the sort (default /scratch/$USER/...: node-local)
 #
 #SBATCH --job-name=seqr-ref-compact
+#SBATCH --account=vlabm
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --time=24:00:00

@@ -19,6 +19,7 @@
 #   OUTER_SIF    the pipeline image (default $SEQR_ROOT/seqr-loading-nested-apptainer.sif)
 #
 #SBATCH --job-name=seqr-ref-export
+#SBATCH --account=vlabm
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --time=24:00:00

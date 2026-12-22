@@ -7,6 +7,7 @@
 # default) reads each whole VCF: a WGS trio takes minutes. Re-running skips nothing, it simply
 # overwrites the profiles.
 #SBATCH --job-name=seqr-ingest-profile
+#SBATCH --account=vlabm
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=2G
