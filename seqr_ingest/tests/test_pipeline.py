@@ -178,3 +178,40 @@ def test_a_site_without_annotation_fails(tmp_path):
     pq.write_table(hits, part)
     with pytest.raises(assemble.AssembleError, match='1 sites have no annotation row'):
         assemble.assemble_contig(sites, entries, [str(part)], 'chr1', str(tmp_path / 'staging'))
+
+
+def test_contigs_in_parallel_give_the_same_run(tmp_path):
+    case = CASES['wes_gatk']  # four contigs
+    runs = {}
+    for n in (1, 4):
+        settings = _settings(tmp_path / str(n), 'wes_gatk')
+        settings.contig_workers = n
+        runs[n] = _annotate(case, settings, f'run{n}')
+    assert list(runs[4]['contigs']) == list(runs[1]['contigs']) == ['chr1', 'chrX', 'chrY', 'chrM']
+    d = run_diff.diff_runs(runs[1]['run_dir'], runs[4]['run_dir'])
+    assert d['identical'], run_diff.diff_text(d)
+
+
+def test_a_failing_contig_fails_a_parallel_run(tmp_path):
+    case = CASES['wes_gatk']
+    settings = _settings(tmp_path, 'wes_gatk')
+    settings.contig_workers = 4
+    good = _vep_for(case)
+
+    def fail_on_x(sites, out):
+        if sites[0]['chrom'] == 'X':
+            raise vep_runner.VepRunError('boom on X')
+        return good(sites, out)
+
+    projects = {g: os.path.join(REPO, p) for g, p in case['projects'].items()}
+    with pytest.raises(vep_runner.VepRunError, match='boom on X'):
+        pipeline.annotate_vcf(
+            os.path.join(REPO, case['vcf']),
+            projects,
+            case['sample_type'],
+            'run1',
+            settings,
+            run_vep=fail_on_x,
+            log=lambda _m: None,
+        )
+    assert not os.path.exists(os.path.join(settings.runs_root, 'run1'))

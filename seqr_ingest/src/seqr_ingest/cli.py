@@ -350,6 +350,7 @@ def cmd_annotate(a) -> int:
         io_threads=a.io_threads,
         vep_chunk_size=a.vep_chunk_size,
         vep_workers=a.vep_workers,
+        contig_workers=a.contig_workers,
     )
     projects = dict(p.split('=', 1) for p in a.project)
 
@@ -595,7 +596,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--io-threads', type=int, default=32)
     s.add_argument('--vep-chunk-size', type=int, default=20_000, help='most variants per VEP process')
     s.add_argument(
-        '--vep-workers', type=int, default=0, help='VEP processes at once (default: the CPUs available, at most 16)'
+        '--vep-workers',
+        type=int,
+        default=0,
+        help='VEP processes at once, across all contigs (default: the CPUs available, at most 16)',
+    )
+    s.add_argument(
+        '--contig-workers',
+        type=int,
+        default=0,
+        help='contigs at once, one process each (default: half the VEP workers, 1 to 4)',
     )
     s.add_argument('--json', help='write the report (per-contig counts and times) here')
     s.set_defaults(func=cmd_annotate)

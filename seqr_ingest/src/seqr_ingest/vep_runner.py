@@ -189,11 +189,14 @@ def run_vep(
     out_path: str,
     chunk_size: int = 20_000,
     workers: int = 1,
+    slots=None,
 ) -> VepRunSummary:
     """VEP every site and write {"variantId", "vep"} JSON lines (gzip) to out_path, running up
     to `workers` VEP processes at once. With a list of sites, chunks are made smaller (see
-    chunk_size_for) so that every worker gets one."""
+    chunk_size_for) so that every worker gets one. slots: a semaphore each VEP process holds
+    while it runs, to limit VEP processes across several run_vep calls at once."""
     from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
 
     summary = VepRunSummary()
     size = chunk_size_for(len(sites) if isinstance(sites, list) else None, chunk_size, workers)
@@ -201,7 +204,8 @@ def run_vep(
 
     def one(chunk: list[dict]) -> tuple[list[dict], dict[str, dict], VepRunSummary]:
         part = VepRunSummary()
-        return chunk, run_chunk(config, chunk, part), part
+        with slots or nullcontext():
+            return chunk, run_chunk(config, chunk, part), part
 
     def write(fh, done) -> None:
         chunk, records, part = done

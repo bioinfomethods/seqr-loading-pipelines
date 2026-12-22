@@ -245,3 +245,29 @@ def test_chunks_shrink_to_give_every_worker_one():
     assert f(1_000, 500, 16) == 500
     assert f(100_000, 20_000, 1) == 20_000
     assert f(None, 20_000, 16) == 20_000
+
+
+def test_slots_limit_vep_processes_across_calls(tmp_path):
+    import threading
+
+    log = tmp_path / 'log'
+    cfg = _script(tmp_path, f'echo start >> {log}\nsleep 0.2\necho end >> {log}\n' + _ECHO)
+    slots = threading.BoundedSemaphore(2)
+    calls = [
+        threading.Thread(
+            target=vep_runner.run_vep,
+            args=(cfg, _many(8), str(tmp_path / f'{i}.jsonl.gz')),
+            kwargs={'chunk_size': 2, 'workers': 4, 'slots': slots},
+        )
+        for i in range(2)
+    ]
+    for t in calls:
+        t.start()
+    for t in calls:
+        t.join()
+    running = most = 0
+    for line in log.read_text().split():
+        running += 1 if line == 'start' else -1
+        most = max(most, running)
+    assert most == 2
+    assert log.read_text().split().count('start') == 8
