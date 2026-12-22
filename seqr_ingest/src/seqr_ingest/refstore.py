@@ -90,11 +90,13 @@ def file_index(path: str) -> FileIndex:
     hi = np.full(n, np.iinfo(np.int64).max, np.int64)
     names = [md.schema.column(i).path for i in range(md.num_columns)]
     pos_col = names.index('pos')
+    last = md.num_columns - 1
     for i in range(n):
         rg = md.row_group(i)
-        ranges = [_chunk_range(rg.column(c)) for c in range(rg.num_columns)]
-        starts[i] = min(r[0] for r in ranges)
-        ends[i] = max(r[1] for r in ranges)
+        # Writers lay a row group's column chunks out in column order, so its range runs from the
+        # first chunk to the end of the last (a read outside it fails loudly: _Window).
+        starts[i] = _chunk_range(rg.column(0))[0]
+        ends[i] = _chunk_range(rg.column(last))[1]
         stats = rg.column(pos_col).statistics
         if stats is not None and stats.has_min_max:
             lo[i], hi[i] = stats.min, stats.max
@@ -144,12 +146,21 @@ class _Window(io.RawIOBase):
         return n
 
 
+_FDS: dict[str, int] = {}
+
+
+def _fd(path: str) -> int:
+    """A read-only descriptor for path, opened once per process (an open is a metadata operation
+    on GPFS, not worth repeating per row group)."""
+    with _FOOTERS_LOCK:
+        fd = _FDS.get(path)
+        if fd is None:
+            fd = _FDS[path] = os.open(path, os.O_RDONLY)
+    return fd
+
+
 def _pread(path: str, length: int, offset: int) -> bytes:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        data = os.pread(fd, length, offset)
-    finally:
-        os.close(fd)
+    data = os.pread(_fd(path), length, offset)
     if len(data) != length:
         msg = f'{path}: short read, {len(data)} of {length} bytes at {offset}'
         raise OSError(msg)
@@ -162,7 +173,7 @@ def read_group(fi: FileIndex, i: int):
 
     start, end = int(fi.starts[i]), int(fi.ends[i])
     window = _Window(fi.size, start, _pread(fi.path, end - start, start))
-    return pq.ParquetFile(window, metadata=fi.metadata).read_row_group(i)
+    return pq.ParquetFile(window, metadata=fi.metadata).read_row_group(i, use_threads=False)
 
 
 def _keep_positions(tbl, positions):
@@ -174,42 +185,80 @@ def _keep_positions(tbl, positions):
 
 
 def matching_rows(path: str, positions: dict, threads: int = IO_THREADS, read_stats: dict | None = None):
-    """The rows of a variant dataset directory at any of positions ({contig: sorted unique numpy
-    int64}), with a chrom column first, as the export's hive layout gives it. read_stats, if
-    given, gets files, row_groups, bytes and rows read."""
+    """matching_rows_many for one dataset directory."""
+    tables, stats = matching_rows_many({'_': path}, positions, threads)
+    if read_stats is not None:
+        read_stats.update(stats['_'])
+    return tables['_']
+
+
+def matching_rows_many(paths: dict, positions: dict, threads: int = IO_THREADS) -> tuple[dict, dict]:
+    """The rows of variant dataset directories ({name: path}) at any of positions ({contig:
+    sorted unique numpy int64}), each with a chrom column first, as the export's hive layout
+    gives it. Footers of all of them are read, then all their row groups, through one pool of
+    threads, so the reads of every dataset are in flight together. Returns ({name: table},
+    {name: files, row_groups, bytes, rows read} plus '_timing')."""
+    import time
+
+    import numpy as np
     import pyarrow as pa
 
-    files = contig_files(path)
-    wanted = [(c, f) for c, fs in files.items() if c in positions and len(positions[c]) for f in fs]
-    any_file = next((f for fs in files.values() for f in fs), None)
-    if any_file is None:
-        msg = f'{path}: no chrom=<contig>/*.parquet files'
-        raise FileNotFoundError(msg)
+    files = {name: contig_files(p) for name, p in paths.items()}
+    for name, fs in files.items():
+        if not fs:
+            msg = f'{paths[name]}: no chrom=<contig>/*.parquet files'
+            raise FileNotFoundError(msg)
+    wanted = [
+        (name, c, f)
+        for name, cf in files.items()
+        for c, fs in cf.items()
+        if c in positions and len(positions[c])
+        for f in fs
+    ]
+    t0 = time.perf_counter()
     with ThreadPoolExecutor(max(1, threads)) as pool:
-        indexes = list(pool.map(lambda cf: (cf[0], file_index(cf[1])), wanted))
-        tasks = [(c, fi, i) for c, fi in indexes for i in selected_groups(fi, positions[c])]
+        indexes = list(pool.map(lambda x: (x[0], x[1], file_index(x[2])), wanted))
+        t1 = time.perf_counter()
+        tasks = [(name, c, fi, i) for name, c, fi in indexes for i in selected_groups(fi, positions[c])]
 
         def fetch(task):
-            c, fi, i = task
+            name, c, fi, i = task
+            t = time.perf_counter()
             tbl = read_group(fi, i)
-            return c, tbl.num_rows, _keep_positions(tbl, positions[c])
+            return name, c, tbl.num_rows, _keep_positions(tbl, positions[c]), time.perf_counter() - t
 
         parts = list(pool.map(fetch, tasks))
-    schema = file_index(any_file).metadata.schema.to_arrow_schema()
-    schema = schema.insert(0, pa.field('chrom', pa.string()))
-    tables = [
-        t.add_column(0, 'chrom', pa.array([c] * t.num_rows, pa.string())).cast(schema)
-        for c, _n, t in parts
-        if t.num_rows
-    ]
-    if read_stats is not None:
-        read_stats.update(
-            files=len(indexes),
-            row_groups=len(tasks),
-            bytes=int(sum(int(fi.ends[i] - fi.starts[i]) for _c, fi, i in tasks)),
-            rows=sum(n for _c, n, _t in parts),
-        )
-    return pa.concat_tables(tables) if tables else schema.empty_table()
+        t2 = time.perf_counter()
+    tables, stats = {}, {}
+    for name, cf in files.items():
+        schema = file_index(next(iter(cf.values()))[0]).metadata.schema.to_arrow_schema()
+        schema = schema.insert(0, pa.field('chrom', pa.string()))
+        mine = [p for p in parts if p[0] == name]
+        kept = [
+            t.add_column(0, 'chrom', pa.array([c] * t.num_rows, pa.string())).cast(schema)
+            for _n, c, _r, t, _s in mine
+            if t.num_rows
+        ]
+        tables[name] = pa.concat_tables(kept) if kept else schema.empty_table()
+        my_tasks = [t for t in tasks if t[0] == name]
+        stats[name] = {
+            'files': sum(1 for x in indexes if x[0] == name),
+            'row_groups': len(my_tasks),
+            'bytes': int(sum(int(fi.ends[i] - fi.starts[i]) for _n, _c, fi, i in my_tasks)),
+            'rows': sum(r for _n, _c, r, _t, _s in mine),
+        }
+    secs = np.array([p[4] for p in parts]) if parts else np.zeros(1)
+    stats['_timing'] = {
+        'threads': threads,
+        'footers': len(indexes),
+        'footers_s': round(t1 - t0, 2),
+        'row_groups': len(tasks),
+        'row_groups_s': round(t2 - t1, 2),
+        'row_groups_per_s': round(len(tasks) / (t2 - t1), 1) if tasks and t2 > t1 else None,
+        'row_group_ms_median': round(float(np.median(secs)) * 1000, 1),
+        'row_group_ms_p90': round(float(np.quantile(secs, 0.9)) * 1000, 1),
+    }
+    return tables, stats
 
 
 # -- compaction ---------------------------------------------------------------------------------

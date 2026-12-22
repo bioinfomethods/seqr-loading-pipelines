@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 from seqr_ingest import refstore
 from seqr_ingest.schemas import LEGACY
@@ -216,10 +217,12 @@ def annotate(
     }
 
     joined = [d for d in (*VARIANT_DATASETS, *(PRIVATE_DATASETS if include_hgmd else ())) if d in export]
+    t = time.perf_counter()
+    rows, stats['reads'] = refstore.matching_rows_many({d: export[d][0] for d in joined}, positions, io_threads)
+    stats['timing'] = {'reference_reads_s': round(time.perf_counter() - t, 2), 'reads': stats['reads'].pop('_timing')}
+    t = time.perf_counter()
     for name in joined:
-        path, _m = export[name]
-        stats['reads'][name] = {}
-        con.register(f'rows_{name}', refstore.matching_rows(path, positions, io_threads, stats['reads'][name]))
+        con.register(f'rows_{name}', rows[name])
         con.execute(
             f"""CREATE TEMP TABLE j_{name} AS
             SELECT s.rid, d.* EXCLUDE (chrom, pos, ref, alt)
@@ -227,6 +230,7 @@ def annotate(
               ON d.chrom = s.contig AND d.pos = s.pos AND d.ref = s.ref AND d.alt = s.alt"""
         )
         con.unregister(f'rows_{name}')
+        del rows[name]
         n, distinct = con.execute(f'SELECT count(*), count(DISTINCT rid) FROM j_{name}').fetchall()[0]
         if n != distinct:
             dup = con.execute(
@@ -235,6 +239,8 @@ def annotate(
             msg = f'{name}: more than one row for {n - distinct} variants, e.g. {[r[0] for r in dup]}'
             raise RefJoinError(msg)
         stats['matched'][name] = n
+    stats['timing']['variant_joins_s'] = round(time.perf_counter() - t, 2)
+    t = time.perf_counter()
 
     _interval_join(
         con, 'screen', export['screen'][0], 'region_types[1]', 'len(region_types) > 0', 'region_type', stats, examples
@@ -249,6 +255,8 @@ def annotate(
         stats,
         examples,
     )
+    stats['timing']['interval_joins_s'] = round(time.perf_counter() - t, 2)
+    t = time.perf_counter()
 
     nv = LEGACY['new_variants']
     pred_type = nv.field('predictions').type
@@ -285,6 +293,7 @@ def annotate(
         ORDER BY s.rid"""
     ).to_arrow_table()  # a relation: to_arrow_table is in DuckDB 1.1 and 2.x
     con.close()
+    stats['timing']['assemble_s'] = round(time.perf_counter() - t, 2)
     return tbl.cast(schema), stats
 
 
