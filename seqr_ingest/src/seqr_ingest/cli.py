@@ -234,6 +234,102 @@ def cmd_refjoin_compact(a) -> int:
     return 0
 
 
+def cmd_versions(a) -> int:
+    from seqr_ingest import annotation_version as av
+    from seqr_ingest.liftover import DEFAULT_CHAIN
+    from seqr_ingest.refjoin import RefJoinError, find_export
+
+    try:
+        export = find_export(a.ref, a.hgmd)
+    except RefJoinError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    vep, vep_desc = av.vep_version(a.vep_config, a.vep_file or [], a.vep_dir or [])
+    ann, ann_desc = av.annotation_version(vep, export, a.hgmd, a.refseq_map, a.chain or DEFAULT_CHAIN)
+    out = {'vep_version': vep, 'annotation_version': ann, 'vep': vep_desc, 'annotation': ann_desc}
+    _write_json(out, a.json)
+    print(f'vep_version={vep}')
+    print(f'annotation_version={ann}')
+    return 0
+
+
+def _cache(a, level=None):
+    from seqr_ingest.variant_cache import VariantCache
+
+    return VariantCache(a.cache, level or a.level, a.version, local_tmp=getattr(a, 'local_tmp', None))
+
+
+def cmd_cache_lookup(a) -> int:
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from seqr_ingest.variant_cache import write_vep_jsonl
+
+    cache = _cache(a)
+    sites = pq.read_table(a.sites)
+    rows, stats = cache.lookup(sites['variantId'], threads=a.io_threads)
+    if a.hits.endswith('.jsonl.gz'):
+        if cache.level != 'vep':
+            print('error: a .jsonl.gz hits file is for the vep level', file=sys.stderr)
+            return 2
+        write_vep_jsonl(rows, a.hits)
+    else:
+        pq.write_table(rows, a.hits)
+    misses = sites.filter(pc.invert(pc.is_in(sites['variantId'], value_set=rows['variantId'])))
+    pq.write_table(misses, a.misses)
+    stats['misses'] = misses.num_rows
+    _write_json(stats, a.json)
+    print(f'{stats["found"]} of {stats["requested"]} variants cached, {misses.num_rows} sites missed')
+    return 0
+
+
+def cmd_cache_publish(a) -> int:
+    import json as _json
+
+    import pyarrow.parquet as pq
+
+    from seqr_ingest.variant_cache import CacheError, vep_rows
+
+    cache = _cache(a)
+    if a.description:
+        with open(a.description) as fh:
+            desc = _json.load(fh)
+        cache.describe(desc.get(cache.level, desc))
+    if bool(a.rows) == bool(a.vep_jsonl):
+        print('error: give --rows or --vep-jsonl', file=sys.stderr)
+        return 2
+    rows = vep_rows(a.vep_jsonl) if a.vep_jsonl else pq.read_table(a.rows)
+    try:
+        shards = cache.publish(rows)
+    except CacheError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    print(f'{rows.num_rows} rows published in {len(shards)} shards')
+    return 0
+
+
+def cmd_cache_rows(a) -> int:
+    import pyarrow.parquet as pq
+
+    from seqr_ingest.variant_cache import CacheError, annotation_rows
+
+    try:
+        rows = annotation_rows(pq.read_table(a.vep_columns), pq.read_table(a.refjoin), pq.read_table(a.liftover))
+    except CacheError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    pq.write_table(rows, a.out)
+    print(f'{rows.num_rows} annotation rows')
+    return 0
+
+
+def cmd_cache_compact(a) -> int:
+    cache = _cache(a)
+    report = cache.compact(min_shards=a.min_shards, max_merge_bytes=a.max_merge_mb << 20, grace_s=a.grace)
+    _print_json({'compacted': report, 'now': cache.summary()})
+    return 0
+
+
 def cmd_runs_index(a) -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -391,7 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser('vep-transform', help="raw VEP JSON -> seqr's VEP columns (parquet)")
     s.add_argument('--config', required=True, help='the same vep-GRCh38.json (for the JSON schema)')
-    s.add_argument('--vep', required=True, help='vep.jsonl.gz from vep-run')
+    s.add_argument('--vep', required=True, nargs='+', help='vep.jsonl.gz from vep-run or cache-lookup (one or more)')
     s.add_argument('--out', required=True)
     s.add_argument('--refseq-map', help='TSV of Ensembl transcript ID -> RefSeq ID (default: none)')
     s.set_defaults(func=cmd_vep_transform)
@@ -441,6 +537,55 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--ref', required=True, help='the reference export root')
     s.add_argument('--hgmd', action='store_true', help='require HGMD too')
     s.set_defaults(func=cmd_refjoin_check)
+
+    s = sub.add_parser('versions', help='the vep_version and annotation_version naming the variant cache levels')
+    s.add_argument('--vep-config', required=True, help="the pipeline's vep-GRCh38.json")
+    s.add_argument('--vep-file', action='append', help='a file the VEP command uses (image, wrapper); repeatable')
+    s.add_argument('--vep-dir', action='append', help='VEP cache or plugin data directory; repeatable')
+    s.add_argument('--ref', required=True, help='the reference data root refjoin uses')
+    s.add_argument('--hgmd', action='store_true', help='HGMD is joined (as refjoin --hgmd)')
+    s.add_argument('--refseq-map', help='the RefSeq map vep-transform uses (default: none)')
+    s.add_argument('--chain', help="liftover chain (default: the pipeline's, shipped with seqr-ingest)")
+    s.add_argument('--json', help='write both versions and their descriptions here (for cache-publish)')
+    s.set_defaults(func=cmd_versions)
+
+    def cache_args(s, level=True):
+        s.add_argument('--cache', required=True, help='the cache root (<root>/<genome>/<level>/<version>/...)')
+        if level:
+            s.add_argument('--level', required=True, choices=['vep', 'annotation'])
+        s.add_argument('--version', required=True, help="the level's version (seqr-ingest versions)")
+
+    s = sub.add_parser('cache-lookup', help='sites -> the cached rows for them, and the sites not cached')
+    cache_args(s)
+    s.add_argument('--sites', required=True, help='parquet with variantId (sites.parquet or misses of the level above)')
+    s.add_argument('--hits', required=True, help='cached rows (parquet; .jsonl.gz for the vep level gives vep-run format)')
+    s.add_argument('--misses', required=True, help='the sites rows not cached (parquet)')
+    s.add_argument('--io-threads', type=int, default=32)
+    s.add_argument('--json', help='write lookup stats here')
+    s.set_defaults(func=cmd_cache_lookup)
+
+    s = sub.add_parser('cache-publish', help='add rows to the cache as new shards (one per contig)')
+    cache_args(s)
+    s.add_argument('--rows', help='rows of the level (annotation: from cache-rows)')
+    s.add_argument('--vep-jsonl', nargs='+', help='vep level: vep.jsonl.gz from vep-run')
+    s.add_argument('--description', help="versions --json output: written as the version's version.json once")
+    s.add_argument('--local-tmp', help='where shards are built before copying (node-local disk)')
+    s.set_defaults(func=cmd_cache_publish)
+
+    s = sub.add_parser('cache-rows', help='vep-transform + refjoin + liftover outputs -> annotation rows')
+    s.add_argument('--vep-columns', required=True, help='vep-transform output')
+    s.add_argument('--refjoin', required=True, help='refjoin output')
+    s.add_argument('--liftover', required=True, help='liftover output')
+    s.add_argument('--out', required=True)
+    s.set_defaults(func=cmd_cache_rows)
+
+    s = sub.add_parser('cache-compact', help='merge small shards per contig (run as a single instance)')
+    cache_args(s)
+    s.add_argument('--min-shards', type=int, default=8, help='merge a contig once it has this many small shards')
+    s.add_argument('--max-merge-mb', type=int, default=256, help='shards this big or bigger are left alone')
+    s.add_argument('--grace', type=float, default=180.0, help='seconds before merged shards are deleted')
+    s.add_argument('--local-tmp', help='where merged shards are built before copying (node-local disk)')
+    s.set_defaults(func=cmd_cache_compact)
 
     s = sub.add_parser('runs-index', help='index run directories and map the baseline to them')
     s.add_argument('runs_root')

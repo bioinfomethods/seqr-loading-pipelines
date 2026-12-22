@@ -70,11 +70,11 @@ class ShardCache:
         self.stats = {'publish': 0, 'read_retries': 0, 'vanished': 0, 'stale': 0, 'relists': 0}
 
     # ------------------------------------------------------------------ write
-    def publish(self, table: pa.Table) -> str:
+    def publish(self, table: pa.Table, row_group_size: int | None = None) -> str:
         """Publish one shard. Returns its file name."""
         name = f'{time.time_ns()}-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}.parquet'
         local = os.path.join(self.local_tmp, f'.{name}')
-        pq.write_table(table, local, compression='zstd')
+        pq.write_table(table, local, compression='zstd', row_group_size=row_group_size)
         staged = os.path.join(self.tmp, name + '.part')
         try:
             shutil.copyfile(local, staged)
@@ -149,6 +149,42 @@ class ShardCache:
                     with open(e.path) as fh:
                         names.update(json.load(fh)['shards'])
         return names
+
+    def live_shards(self) -> list[str]:
+        """Shards not merged into another: what a reader should read. The retired records are read
+        before the listing: a record is written only after its merged shard is in shards/, so
+        whatever the listing shows, no row is lost (at worst a retired shard is read too, and its
+        rows are duplicates)."""
+        retired = self.retired_names()
+        return [n for n in self.list_shards() if n not in retired]
+
+    def retire(self, names: list[str], merged_into: str) -> None:
+        """Record that names were merged into merged_into (already published)."""
+        record = {'time': time.time(), 'merged_into': merged_into, 'shards': names}
+        rec_path = os.path.join(self.retired, f'{uuid.uuid4().hex}.json')
+        with open(rec_path + '.part', 'w') as fh:
+            json.dump(record, fh)
+        os.rename(rec_path + '.part', rec_path)
+
+    def delete_retired(self, grace_s: float) -> int:
+        """Delete shards retired more than grace_s ago. Returns how many were deleted."""
+        deleted = 0
+        now = time.time()
+        with os.scandir(self.retired) as it:
+            records = [e.path for e in it if e.name.endswith('.json')]
+        for rec_path in records:
+            with open(rec_path) as fh:
+                rec = json.load(fh)
+            if now - rec['time'] < grace_s:
+                continue
+            for n in rec['shards']:
+                try:
+                    os.unlink(os.path.join(self.shards, n))
+                    deleted += 1
+                except FileNotFoundError:
+                    pass
+            os.rename(rec_path, rec_path[:-5] + '.done')
+        return deleted
 
     def compact(self, min_shards: int = 8, max_shards: int = 200, grace_s: float = 60.0) -> dict:
         """Merge small shards, then delete shards retired more than grace_s ago."""

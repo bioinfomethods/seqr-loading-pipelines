@@ -186,28 +186,36 @@ def _keep_positions(tbl, positions):
 
 def matching_rows(path: str, positions: dict, threads: int = IO_THREADS, read_stats: dict | None = None):
     """matching_rows_many for one dataset directory."""
-    tables, stats = matching_rows_many({'_': path}, positions, threads)
+    tables, stats = matching_rows_many({'_': dataset_files(path)}, positions, threads)
     if read_stats is not None:
         read_stats.update(stats['_'])
     return tables['_']
 
 
-def matching_rows_many(paths: dict, positions: dict, threads: int = IO_THREADS) -> tuple[dict, dict]:
-    """The rows of variant dataset directories ({name: path}) at any of positions ({contig:
-    sorted unique numpy int64}), each with a chrom column first, as the export's hive layout
-    gives it. Footers of all of them are read, then all their row groups, through one pool of
-    threads, so the reads of every dataset are in flight together. Returns ({name: table},
-    {name: files, row_groups, bytes, rows read} plus '_timing')."""
+def dataset_files(path: str) -> dict[str, list[str]]:
+    """contig_files of a variant dataset directory, which must have some."""
+    files = contig_files(path)
+    if not files:
+        msg = f'{path}: no chrom=<contig>/*.parquet files'
+        raise FileNotFoundError(msg)
+    return files
+
+
+def matching_rows_many(
+    datasets: dict, positions: dict, threads: int = IO_THREADS, schemas: dict | None = None
+) -> tuple[dict, dict]:
+    """The rows of datasets ({name: {contig: [parquet files]}}, e.g. dataset_files()) at any of
+    positions ({contig: sorted unique numpy int64}), each with a chrom column first, as the
+    export's hive layout gives it. Footers of all of them are read, then all their row groups,
+    through one pool of threads, so the reads of every dataset are in flight together. A dataset
+    with no files gives an empty table of schemas[name] (without chrom), or None. Returns
+    ({name: table}, {name: files, row_groups, bytes, rows read} plus '_timing')."""
     import time
 
     import numpy as np
     import pyarrow as pa
 
-    files = {name: contig_files(p) for name, p in paths.items()}
-    for name, fs in files.items():
-        if not fs:
-            msg = f'{paths[name]}: no chrom=<contig>/*.parquet files'
-            raise FileNotFoundError(msg)
+    files = datasets
     wanted = [
         (name, c, f)
         for name, cf in files.items()
@@ -231,7 +239,15 @@ def matching_rows_many(paths: dict, positions: dict, threads: int = IO_THREADS) 
         t2 = time.perf_counter()
     tables, stats = {}, {}
     for name, cf in files.items():
-        schema = file_index(next(iter(cf.values()))[0]).metadata.schema.to_arrow_schema()
+        first = next((f for fs in cf.values() for f in fs), None)
+        if first is not None:
+            schema = file_index(first).metadata.schema.to_arrow_schema()
+        elif (schemas or {}).get(name) is not None:
+            schema = schemas[name]
+        else:
+            tables[name] = None
+            stats[name] = {'files': 0, 'row_groups': 0, 'bytes': 0, 'rows': 0}
+            continue
         schema = schema.insert(0, pa.field('chrom', pa.string()))
         mine = [p for p in parts if p[0] == name]
         kept = [

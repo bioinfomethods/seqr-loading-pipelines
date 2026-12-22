@@ -381,9 +381,10 @@ def columns_schema():
 
 
 def transform_file(
-    vep_path: str, schema_str: str, out_path: str, refseq_map: dict | None = None, batch_rows: int = 20_000
+    vep_path, schema_str: str, out_path: str, refseq_map: dict | None = None, batch_rows: int = 20_000
 ) -> int:
-    """vep_runner's vep.jsonl.gz -> a parquet of the VEP columns per variantId. Returns rows."""
+    """vep_runner's vep.jsonl.gz (one path or several) -> a parquet of the VEP columns per
+    variantId. Returns rows."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -394,7 +395,8 @@ def transform_file(
     n = 0
     buf: list[dict] = []
     with pq.ParquetWriter(out_path, schema) as w:
-        for vid, raw in read_vep_records(vep_path):
+        records = (r for p in ([vep_path] if isinstance(vep_path, str) else vep_path) for r in read_vep_records(p))
+        for vid, raw in records:
             try:
                 cols = transform(coerce(raw, vep_type), refseq_map)
             except VepTransformError as e:

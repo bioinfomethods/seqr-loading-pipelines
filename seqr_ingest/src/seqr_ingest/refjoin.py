@@ -218,7 +218,9 @@ def annotate(
 
     joined = [d for d in (*VARIANT_DATASETS, *(PRIVATE_DATASETS if include_hgmd else ())) if d in export]
     t = time.perf_counter()
-    rows, stats['reads'] = refstore.matching_rows_many({d: export[d][0] for d in joined}, positions, io_threads)
+    rows, stats['reads'] = refstore.matching_rows_many(
+        {d: refstore.dataset_files(export[d][0]) for d in joined}, positions, io_threads
+    )
     stats['timing'] = {'reference_reads_s': round(time.perf_counter() - t, 2), 'reads': stats['reads'].pop('_timing')}
     t = time.perf_counter()
     for name in joined:
