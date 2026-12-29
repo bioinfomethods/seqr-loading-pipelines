@@ -336,17 +336,23 @@ def cmd_cache_compact(a) -> int:
     return 0
 
 
-def cmd_annotate(a) -> int:
+# Errors a pipeline stage reports as "error: ..." (exit 2) rather than a traceback.
+def _stage_errors():
     from seqr_ingest.assemble import AssembleError
-    from seqr_ingest.pipeline import Settings, annotate_vcf
     from seqr_ingest.refjoin import RefJoinError
     from seqr_ingest.variant_cache import CacheError
     from seqr_ingest.vcf_split import VcfSplitError
     from seqr_ingest.vep_runner import VepRunError
-    from seqr_ingest.vep_transform import DEFAULT_REFSEQ_MAP, VepTransformError
+    from seqr_ingest.vep_transform import VepTransformError
 
-    refseq = None if a.refseq_map == 'none' else (a.refseq_map or DEFAULT_REFSEQ_MAP)
-    settings = Settings(
+    return (AssembleError, CacheError, RefJoinError, VcfSplitError, VepRunError, VepTransformError)
+
+
+def _pipeline_settings(a):
+    from seqr_ingest.pipeline import Settings
+    from seqr_ingest.vep_transform import DEFAULT_REFSEQ_MAP
+
+    return Settings(
         runs_root=a.runs,
         cache_root=a.cache,
         ref_root=a.ref,
@@ -354,25 +360,87 @@ def cmd_annotate(a) -> int:
         work_dir=a.work,
         vep_files=a.vep_file or [],
         vep_dirs=a.vep_dir or [],
-        refseq_map=refseq,
+        refseq_map=None if a.refseq_map == 'none' else (a.refseq_map or DEFAULT_REFSEQ_MAP),
         include_hgmd=a.hgmd,
         io_threads=a.io_threads,
         vep_chunk_size=a.vep_chunk_size,
         vep_workers=a.vep_workers,
-        contig_workers=a.contig_workers,
+        contig_workers=getattr(a, 'contig_workers', 0),
     )
+
+
+def _log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def cmd_annotate(a) -> int:
+    from seqr_ingest.pipeline import annotate_vcf
+
     projects = dict(p.split('=', 1) for p in a.project)
-
-    def log(msg):
-        print(msg, file=sys.stderr, flush=True)
-
     try:
-        report = annotate_vcf(a.vcf, projects, a.sample_type, a.run_id, settings, a.assay, log=log)
-    except (AssembleError, CacheError, RefJoinError, VcfSplitError, VepRunError, VepTransformError) as e:
+        report = annotate_vcf(a.vcf, projects, a.sample_type, a.run_id, _pipeline_settings(a), a.assay, log=_log)
+    except _stage_errors() as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
     _write_json(report, a.json)
     print(f"{report['run_dir']} in {report['seconds']} s")
+    return 0
+
+
+def cmd_vep_config(a) -> int:
+    from seqr_ingest.vep_runner import write_wrapped_config
+
+    write_wrapped_config(a.config, a.wrapper, a.out)
+    return 0
+
+
+def cmd_prepare(a) -> int:
+    from seqr_ingest.pipeline import prepare
+    from seqr_ingest.vep_runner import default_workers
+
+    projects = dict(p.split('=', 1) for p in a.project)
+    settings = _pipeline_settings(a)
+    try:
+        state = prepare(
+            a.vcf,
+            projects,
+            a.sample_type,
+            a.run_id,
+            settings,
+            a.work,
+            a.assay,
+            log=_log,
+            split_workers=a.split_workers or default_workers(),
+        )
+    except _stage_errors() as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    print(' '.join(state['contigs']))
+    return 0
+
+
+def cmd_annotate_contig(a) -> int:
+    from seqr_ingest.pipeline import annotate_contig
+
+    try:
+        stats = annotate_contig(a.work, a.contig, tmp=a.tmp, vep_workers=a.vep_workers)
+    except _stage_errors() as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    print(f'{a.contig}: {json.dumps(stats)}')
+    return 0
+
+
+def cmd_finish(a) -> int:
+    from seqr_ingest.pipeline import finish
+
+    try:
+        report = finish(a.work, keep_state=a.keep_state)
+    except _stage_errors() as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 2
+    _write_json(report, a.json)
+    print(report['run_dir'])
     return 0
 
 
@@ -595,31 +663,36 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--hgmd', action='store_true', help='require HGMD too')
     s.set_defaults(func=cmd_refjoin_check)
 
+    def run_args(s, work_help):
+        """The VCF, the run, and the settings fixed for the run (prepare, annotate)."""
+        s.add_argument('--vcf', required=True)
+        s.add_argument('--project', action='append', required=True, metavar='GUID=PEDIGREE_TSV')
+        s.add_argument('--sample-type', required=True, choices=['WES', 'WGS'], help='LRS runs load as WGS')
+        s.add_argument('--assay', default='', choices=['', 'LRS'], help="'LRS' for long read (metadata.json)")
+        s.add_argument('--run-id', required=True)
+        s.add_argument('--runs', required=True, help='runs root: the run is written to <runs>/<run-id>')
+        s.add_argument('--cache', required=True, help='variant cache root')
+        s.add_argument('--ref', required=True, help='reference data root (the compacted export)')
+        s.add_argument('--vep-config', required=True, help="the pipeline's vep-GRCh38.json")
+        s.add_argument(
+            '--vep-file', action='append', help='a file the VEP command uses (image, wrapper): for vep_version'
+        )
+        s.add_argument('--vep-dir', action='append', help='VEP cache or plugin data directory: for vep_version')
+        s.add_argument(
+            '--refseq-map', help="Ensembl -> RefSeq TSV (default: the pipeline's GENCODE v44 map; 'none' for none)"
+        )
+        s.add_argument('--hgmd', action='store_true', help="join HGMD (MCRI's runs do not)")
+        s.add_argument('--work', required=True, help=work_help)
+        s.add_argument('--io-threads', type=int, default=32)
+        s.add_argument('--vep-chunk-size', type=int, default=20_000, help='most variants per VEP process')
+
+    vep_workers_help = 'VEP processes at once (default: the CPUs available, at most 16)'
+
     s = sub.add_parser(
         'annotate', help='VCF -> run directory: every stage (split, cache, VEP, refjoin, liftover, assemble) on one node'
     )
-    s.add_argument('--vcf', required=True)
-    s.add_argument('--project', action='append', required=True, metavar='GUID=PEDIGREE_TSV')
-    s.add_argument('--sample-type', required=True, choices=['WES', 'WGS'], help='LRS runs load as WGS')
-    s.add_argument('--assay', default='', choices=['', 'LRS'], help="'LRS' for long read (metadata.json)")
-    s.add_argument('--run-id', required=True)
-    s.add_argument('--runs', required=True, help='runs root: the run is written to <runs>/<run-id>')
-    s.add_argument('--cache', required=True, help='variant cache root')
-    s.add_argument('--ref', required=True, help='reference data root (the compacted export)')
-    s.add_argument('--vep-config', required=True, help="the pipeline's vep-GRCh38.json")
-    s.add_argument('--vep-file', action='append', help='a file the VEP command uses (image, wrapper): for vep_version')
-    s.add_argument('--vep-dir', action='append', help='VEP cache or plugin data directory: for vep_version')
-    s.add_argument('--refseq-map', help="Ensembl -> RefSeq TSV (default: the pipeline's GENCODE v44 map; 'none' for none)")
-    s.add_argument('--hgmd', action='store_true', help="join HGMD (MCRI's runs do not)")
-    s.add_argument('--work', required=True, help='working directory (node-local disk)')
-    s.add_argument('--io-threads', type=int, default=32)
-    s.add_argument('--vep-chunk-size', type=int, default=20_000, help='most variants per VEP process')
-    s.add_argument(
-        '--vep-workers',
-        type=int,
-        default=0,
-        help='VEP processes at once, across all contigs (default: the CPUs available, at most 16)',
-    )
+    run_args(s, 'working directory (node-local disk)')
+    s.add_argument('--vep-workers', type=int, default=0, help=vep_workers_help + ', across all contigs')
     s.add_argument(
         '--contig-workers',
         type=int,
@@ -628,6 +701,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument('--json', help='write the report (per-contig counts and times) here')
     s.set_defaults(func=cmd_annotate)
+
+    s = sub.add_parser('vep-config', help="the pipeline's VEP config with its command replaced by a wrapper script")
+    s.add_argument('--config', required=True, help="the pipeline's vep-GRCh38.json")
+    s.add_argument('--wrapper', required=True, help='e.g. hpc/vep_seqr_ingest.sh')
+    s.add_argument('--out', required=True)
+    s.set_defaults(func=cmd_vep_config)
+
+    s = sub.add_parser(
+        'prepare',
+        help='stage 1 of annotate: split the VCF and fix the run (settings, versions) for annotate-contig and finish',
+    )
+    run_args(s, "the run's working directory, on a filesystem every stage's node sees (e.g. <runs>/.work/<run-id>)")
+    s.add_argument('--split-workers', type=int, default=0, help='contigs split at once (default: the CPUs available)')
+    s.set_defaults(func=cmd_prepare, vep_workers=0)
+
+    s = sub.add_parser('annotate-contig', help='stage 2 of annotate: one contig of a prepared run')
+    s.add_argument('--work', required=True, help="the run's working directory (prepare --work), or its run.json")
+    s.add_argument('--contig', required=True, help="e.g. chr1; one the VCF has no sites on is recorded as done")
+    s.add_argument('--tmp', help='node-local scratch for intermediate files (default: under --work)')
+    s.add_argument('--vep-workers', type=int, default=0, help=vep_workers_help)
+    s.set_defaults(func=cmd_annotate_contig)
+
+    s = sub.add_parser('finish', help='stage 3 of annotate: check every contig, write metadata.json, publish the run')
+    s.add_argument('--work', required=True, help="the run's working directory (prepare --work), or its run.json")
+    s.add_argument('--json', help='write the report (per-contig counts and times) here')
+    s.add_argument(
+        '--keep-state', action='store_true', help='remove only the split, keeping run.json and contig stats'
+    )
+    s.set_defaults(func=cmd_finish)
 
     s = sub.add_parser('versions', help='the vep_version and annotation_version naming the variant cache levels')
     s.add_argument('--vep-config', required=True, help="the pipeline's vep-GRCh38.json")

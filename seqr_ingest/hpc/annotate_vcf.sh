@@ -48,7 +48,6 @@ RUNTIME_ROOT=${RUNTIME_ROOT:-/misc/bioinf-ops/seqr-clickhouse-ingest}
 INGEST_ROOT=${INGEST_ROOT:-$RUNTIME_ROOT/seqr-ingest}
 REF_ROOT=${REF_ROOT:-$RUNTIME_ROOT/reference-compact/GRCh38}
 WORK=${WORK:-/scratch/$USER/seqr-ingest-${SLURM_JOB_ID:-$$}}
-PY=$(dirname "$SEQR_INGEST")/python
 
 # sbatch runs a copy of this script: find the wrapper beside the original.
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -63,14 +62,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 # The pipeline's config with its command replaced by the wrapper (which sets PERL5LIB and the
 # mounts itself): the JSON schema, which the transform needs, stays the pipeline's.
-"$PY" - "$SEQR_VEP_CONFIG" "$WRAPPER" "$WORK/vep-config.json" <<'EOF'
-import json, sys
-src, wrapper, out = sys.argv[1:]
-c = json.load(open(src))
-c['command'] = ['bash', wrapper]
-c['env'] = {}
-json.dump(c, open(out, 'w'), indent=1)
-EOF
+"$SEQR_INGEST" vep-config --config "$SEQR_VEP_CONFIG" --wrapper "$WRAPPER" --out "$WORK/vep-config.json"
 
 PROJECTS=()
 for p in "$@"; do PROJECTS+=(--project "$p"); done

@@ -66,6 +66,21 @@ class VepConfig:
         return cls(command=list(c['command']), env=dict(c.get('env') or {}), schema=c['vep_json_schema'])
 
 
+def write_wrapped_config(src: str, wrapper: str, out: str) -> None:
+    """The pipeline's VEP config (src) with its command replaced by a wrapper script that runs
+    VEP itself (hpc/vep_seqr_ingest.sh: the image, PERL5LIB and the mounts), so env is cleared.
+    The JSON schema, which the transform needs, stays the pipeline's. The config is part of
+    vep_version, so every way of running the pipeline must write it the same way: this way."""
+    with open(src) as fh:
+        c = json.load(fh)
+    c['command'] = ['bash', os.path.abspath(wrapper)]
+    c['env'] = {}
+    tmp = f'{out}.{os.getpid()}.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(c, fh, indent=1)
+    os.replace(tmp, out)
+
+
 @dataclass
 class VepRunSummary:
     variants: int = 0

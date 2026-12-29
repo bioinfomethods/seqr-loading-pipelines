@@ -261,3 +261,67 @@ def test_diff_fields_breaks_a_column_down_by_field(tmp_path):
     assert biotype['examples'][0]['b'] == '(absent)'
     same = run_diff.field_differences(run, run, 'new_variants.rsid')
     assert (same['rows_examined'], same['fields']) == (0, {})
+
+
+def test_stages_give_the_same_run_as_annotate(tmp_path):
+    """prepare, each contig on its own (as separate jobs would, with their own scratch), then
+    finish: the same run as annotate_vcf. finish refuses while a contig is missing, and a contig
+    the VCF has no sites on is recorded as done."""
+    case = CASES['wes_gatk']
+    projects = {g: os.path.join(REPO, p) for g, p in case['projects'].items()}
+    whole = _annotate(case, _settings(tmp_path / 'whole', 'wes_gatk'), 'run1')
+
+    settings = _settings(tmp_path / 'staged', 'wes_gatk')
+    work = str(tmp_path / 'staged' / 'runs' / '.work' / 'run1')
+    state = pipeline.prepare(
+        os.path.join(REPO, case['vcf']), projects, case['sample_type'], 'run1', settings, work, log=lambda _m: None
+    )
+    assert list(state['contigs']) == ['chr1', 'chrX', 'chrY', 'chrM']
+    run_vep = _vep_for(case)
+    for i, contig in enumerate(state['contigs']):
+        pipeline.annotate_contig(work, contig, tmp=str(tmp_path / f'node{i}'), run_vep=run_vep)
+        if contig == 'chrX':
+            with pytest.raises(assemble.AssembleError, match='not annotated yet: chrY, chrM'):
+                pipeline.finish(work)
+    assert pipeline.annotate_contig(work, 'chr5', run_vep=run_vep) == {'sites': 0}
+    staged = pipeline.finish(work)
+    assert not os.path.exists(work)
+    assert list(staged['contigs']) == list(whole['contigs'])
+    d = run_diff.diff_runs(whole['run_dir'], staged['run_dir'])
+    assert d['identical'], run_diff.diff_text(d)
+    assert _json(os.path.join(staged['run_dir'], 'metadata.json')) == _json(
+        os.path.join(whole['run_dir'], 'metadata.json')
+    )
+
+
+def test_stage_commands(tmp_path):
+    """The three CLI stages, with VEP answered from the case's fixture through a VEP config."""
+    import subprocess
+
+    case = CASES['vep_synth']
+    cfg = _json(CONFIG)
+    cfg['command'] = [sys.executable, FAKE_VEP, os.path.join(REPO, case['vep_fixture'])]
+    cfg['env'] = {}
+    vep_config = tmp_path / 'vep.json'
+    vep_config.write_text(json.dumps(cfg))
+    runs, work = tmp_path / 'runs', tmp_path / 'runs' / '.work' / 'r1'
+    project = [x for g, p in case['projects'].items() for x in ('--project', f'{g}={os.path.join(REPO, p)}')]
+
+    def cli(*args):
+        p = subprocess.run(
+            [sys.executable, '-m', 'seqr_ingest.cli', *args], capture_output=True, text=True, check=False
+        )
+        assert p.returncode == 0, p.stderr
+        return p.stdout.strip()
+
+    contigs = cli(
+        'prepare', '--vcf', os.path.join(REPO, case['vcf']), *project, '--sample-type', case['sample_type'],
+        '--run-id', 'r1', '--runs', str(runs), '--cache', str(tmp_path / 'cache'),
+        '--ref', os.path.join(REF, 'test_tables'), '--vep-config', str(vep_config), '--hgmd', '--work', str(work),
+    )  # fmt: skip
+    assert contigs == 'chr1'
+    out = cli('annotate-contig', '--work', str(work), '--contig', 'chr1', '--tmp', str(tmp_path / 'node'))
+    assert json.loads(out.split(': ', 1)[1])['vep_run'] == 9
+    assert cli('finish', '--work', str(work), '--json', str(tmp_path / 'report.json')) == str(runs / 'r1')
+    assert os.path.exists(runs / 'r1' / 'READY')
+    assert _json(tmp_path / 'report.json')['contigs']['chr1']['sites'] == 9

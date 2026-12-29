@@ -20,6 +20,30 @@ See [PHASE0.md](PHASE0.md) for the runbook.
 | `refstore` | Row-group reads of the reference export (only row groups holding a wanted position, one read each, footers cached) and `refjoin-compact`, which rewrites the export into sorted ~1 MiB row groups for those reads (`hpc/compact_reference_data.sbatch`) |
 | `cache`, `cache_stress` | The lock-free shard store the variant cache is built on, and its multi-node stress test |
 | `variant_cache` | The variant cache's two levels (raw VEP output by `vep_version`; finished annotation rows by `annotation_version`), each a per-contig directory of immutable parquet shards: lookup by row group, publish as new shards, single-instance compaction (`cache-lookup`, `cache-publish`, `cache-rows`, `cache-compact`) |
+| `pipeline`, `assemble` | The annotation pipeline in three stages (`prepare`, `annotate-contig`, `finish`), or all on one node (`annotate`), writing a contract 2 run directory |
 | `annotation_version` | The two versions, hashed from the VEP config, image and data, the reference manifests, RefSeq map, liftover chain, HGMD setting and `TRANSFORM_VERSION` (bumped by hand when rows change; `tests/test_variant_cache.py` fingerprints them) (`versions`) |
 
 Run `seqr-ingest --help` for the commands. `hpc/` holds the SLURM and shell wrappers.
+
+## Annotating a VCF
+
+The VCF must be bgzipped and indexed (`.tbi` or `.csi`).
+
+**With Bpipe, one SLURM job per contig** (`bpipe/annotate.groovy`; paths, the VEP image and SLURM
+resources in `bpipe/bpipe.config`, each overridable with `-p NAME=value`). Run it from a
+directory on a shared filesystem: the run's state goes to `work/` there.
+
+```
+bpipe run -p RUN_ID=<run id> -p SAMPLE_TYPE=WGS -p PROJECTS=<project GUID>=<pedigree.tsv> <checkout>/seqr_ingest/bpipe/annotate.groovy <vcf.gz>
+```
+
+`PROJECTS` takes several projects separated by commas; `-p ASSAY=LRS` marks a long-read run. The
+stages are `vep_config` (the VEP config pointing at `hpc/vep_seqr_ingest.sh`), `prepare` (split
+and versions), `annotate_contig` per contig, and `finish_run`, which publishes `runs/<RUN_ID>`
+with `READY`. A rerun only redoes what is out of date, so a failed run resumes where it stopped.
+
+**On one node** (an interactive shell or one sbatch job): `hpc/annotate_vcf.sh <vcf.gz> <run id>
+<WES|WGS> <GUID>=<pedigree.tsv>`. Contigs run in parallel within the node.
+
+`tests/test_bpipe.py` runs the Bpipe pipeline locally when Bpipe is installed (`BPIPE=<bpipe>`).
+
