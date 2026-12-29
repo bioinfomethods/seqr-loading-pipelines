@@ -12,8 +12,9 @@
 #   SEQR_ROOT, RUNTIME_ROOT, REF_DATA_ROOT   as in the launch script
 #   OUTER_SIF   the pipeline image (default $SEQR_ROOT/seqr-loading-nested-apptainer.sif)
 #
-#   SEQR_VEP_SIF  the image for the new path (default: the wrapper's, MCRI's vep_110.1.sif);
-#                 set it to a rebuilt image (vep_110.1_loftee.def) to see what that changes
+#   SEQR_VEP_SIF  the image for the new path (default: MCRI's vep_110.1.sif, the Hail path's
+#                 image, so only the wrapper differs); set it to the LOFTEE image
+#                 (vep_110.1_loftee.sif) to see what that changes
 #
 # The new path mounts $REF_DATA_ROOT/vep-data/GRCh38 at /opt/vep/.vep (SEQR_VEP_CACHE), as the
 # pipeline container does: the VEP image has no data of its own. The summary counts, for every
@@ -27,6 +28,7 @@ N=${3:-300}
 OUTER_SIF=${OUTER_SIF:-$SEQR_ROOT/seqr-loading-nested-apptainer.sif}
 HERE=$(cd "$(dirname "$0")" && pwd)
 WRAPPER=$HERE/vep_seqr_ingest.sh
+export SEQR_VEP_SIF=${SEQR_VEP_SIF:-/hpc/bpipeLibrary/shared/seqr-loading-clickhouse/vep_110.1.sif}
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -64,7 +66,7 @@ apptainer run \
 cp "$TMP/hailtmp/vep_warnings.txt" "$OUT/hail_path.warnings" 2>/dev/null || true
 
 # 2. The new path.
-echo "running vep_seqr_ingest.sh (image ${SEQR_VEP_SIF:-wrapper default})..." >&2
+echo "running vep_seqr_ingest.sh (image $SEQR_VEP_SIF)..." >&2
 SEQR_VEP_CACHE=$REF_DATA_ROOT/vep-data/GRCh38 PERL5LIB=/plugins "$WRAPPER" < "$OUT/input.vcf" \
     > "$OUT/new_path.json" 2> "$OUT/new_path.stderr" \
     || echo "WARN: wrapper exited $?" >&2

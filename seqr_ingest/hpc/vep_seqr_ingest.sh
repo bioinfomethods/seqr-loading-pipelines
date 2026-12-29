@@ -17,7 +17,8 @@
 #
 # Input is VCF on stdin, output is VEP JSON on stdout, as hl.vep and vep-run expect.
 #
-#   SEQR_VEP_SIF    the VEP image (default below)
+#   SEQR_VEP_SIF    the VEP image (required: vep_110.1_loftee.sif, built from Dockerfile.vep_GRCh38).
+#                   No default, so a run can never fall back to an image without LOFTEE.
 #   SEQR_VEP_CACHE  host directory to mount at /opt/vep/.vep (default: none, use the image's)
 #   SEQR_VEP_PERL_HASH_SEED
 #                   Perl hash seed, default 0. Some plugins (UTRAnnotator) report whichever of
@@ -26,7 +27,7 @@
 #                   seed makes runs repeatable. Set it to the empty string for Perl's default.
 set -o pipefail
 
-SIF=${SEQR_VEP_SIF:-/hpc/bpipeLibrary/shared/seqr-loading-clickhouse/vep_110.1.sif}
+SIF=${SEQR_VEP_SIF:?export SEQR_VEP_SIF=<the VEP image built from Dockerfile.vep_GRCh38>}
 BINDS=()
 if [ -n "${SEQR_VEP_CACHE:-}" ]; then
     BINDS=(-B "$SEQR_VEP_CACHE:/opt/vep/.vep")
