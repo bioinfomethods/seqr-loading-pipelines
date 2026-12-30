@@ -97,3 +97,10 @@ def test_annotate_groovy(setup):
     _bpipe(cmd, run)
     rerun = (run / 'commandlog.txt').read_text()[len(log) :]
     assert [x for x in rerun.splitlines() if x.strip() and not x.startswith('#')] == [], rerun
+
+    # Another run ID in the same directory is refused, rather than skipped as up to date.
+    other = [x.replace('RUN_ID=bp1', 'RUN_ID=bp2') for x in cmd]
+    p = subprocess.run(other, cwd=run, capture_output=True, text=True, timeout=900, check=False)
+    assert p.returncode != 0, p.stdout[-4000:]
+    assert 'holds run bp1' in p.stdout + p.stderr, p.stdout[-4000:] + p.stderr[-2000:]
+    assert not (tmp_path / 'runs' / 'bp2').exists()

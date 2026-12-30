@@ -2,9 +2,10 @@
 // contig) and finish. See annotate.groovy for the pipeline and bpipe.config for the settings
 // (paths, the VEP image, SLURM resources), each overridable with -p NAME=value.
 //
-// The run's state lives in WORK (run.json, the split, per-contig stats), which must be on a
-// filesystem every node sees: it is relative to the Bpipe run directory. Each contig job's
-// intermediate files go to node-local TMP.
+// Each run needs a Bpipe run directory of its own: prepare refuses a directory that holds
+// another run. The run's state lives in WORK (run.json, the split, per-contig stats), which
+// must be on a filesystem every node sees: it is relative to the Bpipe run directory. Each
+// contig job's intermediate files go to node-local TMP.
 
 WORK = 'work'
 
@@ -32,6 +33,18 @@ prepare = {
              RUNS : 'runs root', CACHE : 'variant cache root', REF : 'compacted reference data root',
              VEP_SIF : 'the VEP image', VEP_WRAPPER : 'hpc/vep_seqr_ingest.sh', VEP_DATA : 'VEP cache and plugin data'
     var ASSAY : '', HGMD : false
+
+    // One run per Bpipe run directory: Bpipe skips commands whose outputs are up to date,
+    // whatever the parameters, so a second run started here would silently reuse this one's.
+    // This check runs even when the command is skipped.
+    def state = new File("$WORK/run.json")
+    if (state.exists()) {
+        def prev = new groovy.json.JsonSlurper().parse(state)
+        def vcf = new File("$input.gz").canonicalPath
+        if (prev.run_id != RUN_ID || new File(prev.vcf).canonicalPath != vcf)
+            fail """This directory (${new File('.').canonicalPath}) holds run ${prev.run_id} of ${prev.vcf}.
+                    Start run $RUN_ID of $vcf in a directory of its own."""
+    }
 
     def projects = PROJECTS.split(',').collect { "--project ${it.trim()}" }.join(' ')
     def hgmd = HGMD.toString() == 'true' ? '--hgmd' : ''

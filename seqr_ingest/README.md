@@ -30,8 +30,9 @@ Run `seqr-ingest --help` for the commands. `hpc/` holds the SLURM and shell wrap
 The VCF must be bgzipped and indexed (`.tbi` or `.csi`).
 
 **With Bpipe, one SLURM job per contig** (`bpipe/annotate.groovy`; paths, the VEP image and SLURM
-resources in `bpipe/bpipe.config`, each overridable with `-p NAME=value`). Run it from a
-directory on a shared filesystem: the run's state goes to `work/` there.
+resources in `bpipe/bpipe.config`, each overridable with `-p NAME=value`). Run each run from a
+new directory of its own on a shared filesystem: the run's state goes to `work/` there, and
+`prepare` refuses a directory that already holds a different run ID or VCF.
 
 ```
 bpipe run -p RUN_ID=<run id> -p SAMPLE_TYPE=WGS -p PROJECTS=<project GUID>=<pedigree.tsv> <checkout>/seqr_ingest/bpipe/annotate.groovy <vcf.gz>
